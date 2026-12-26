@@ -1,4 +1,6 @@
 """Behavior and available space in the real registered review workspace."""
+import sys
+
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QScrollArea, QWidget
@@ -33,7 +35,14 @@ def test_workspace_keeps_results_visible_and_pills_independent(qapp):
         page.filter_toggle.setChecked(True)
         qapp.processEvents()
         cloud = page.filter_facets
-        assert cloud.horizontalScrollBar().maximum() == 0
+        # Qt can reserve one unit of horizontal range on macOS even with
+        # ScrollBarAlwaysOff. Check the painted bounds of every pill.
+        assert not cloud.horizontalScrollBar().isVisible()
+        if sys.platform != "darwin":
+            assert cloud.horizontalScrollBar().maximum() == 0
+        for row in range(cloud.count()):
+            pill = cloud.visualItemRect(cloud.item(row)).adjusted(2, 2, -2, -2)
+            assert 0 <= pill.left() <= pill.right() < cloud.viewport().width()
         facets = {tuple(cloud.item(i).data(Qt.UserRole)): cloud.item(i) for i in range(cloud.count())}
         assert ('tag', '剧情') in facets
         assert not any('|' in value for _, value in facets)

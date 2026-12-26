@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QApplication, QDialogButtonBox, QFileDialog, QMess
 
 import config
 from main import _register_pages
+from tests.qt_confirmation import reviewed_title
 from tests.test_round2_video import click, switch_tab, choose_row
 from tests.test_round4_video import pick_files
 from ui.main_window import MainWindow
@@ -60,7 +61,7 @@ def approve(qtbot):
         dialog = QApplication.activeModalWidget()
         if not dialog:
             return
-        title = dialog.windowTitle()
+        title = reviewed_title(dialog)
         if not expected or title != expected[0]:
             errors.append(title + " " + (dialog.text() if isinstance(dialog, QMessageBox) else ""))
             dialog.reject()

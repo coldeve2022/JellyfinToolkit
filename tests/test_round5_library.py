@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 
 import config
 from config import ToolkitConfig
+from tests.qt_confirmation import reviewed_title
 from ui.main_window import MainWindow
 from ui.routes import ROUTES
 from ui.services import TaskManager, busy, invalidate_snapshots, state_context
@@ -195,8 +196,8 @@ def answer_dialog(control, *, expected=None, proceed=True):
             allow = proceed and lines == [str(expected)]
             click(box.button(QDialogButtonBox.Ok if allow else QDialogButtonBox.Cancel))
         elif isinstance(dialog, QMessageBox):
-            observed.append(dialog.windowTitle())
-            if expected is None and dialog.windowTitle() == "审核恢复计划":
+            observed.append(reviewed_title(dialog))
+            if expected is None and observed[-1] == "审核恢复计划":
                 click(dialog.button(QMessageBox.Yes if proceed else QMessageBox.No))
             else:
                 dialog.reject()
