@@ -37,7 +37,10 @@ def test_longest_sibling_owns_language_variants_across_folders(tmp_path, locatio
 
     assert tracks(video) == []
     assert tracks(other) == []
-    assert tracks(episode) == [owned]
+    # On case-insensitive volumes both Subs and subs can refer to this
+    # directory. Require exactly one result and verify its filesystem identity.
+    track, = tracks(episode)
+    assert track.samefile(owned)
 
 
 def test_ownership_never_leaks_between_source_directories_or_scans(tmp_path):
