@@ -45,7 +45,15 @@ jobs:
 
       - name: 安装 FFmpeg（macOS）
         if: runner.os == 'macOS'
-        run: brew install ffmpeg
+        run: |
+          brew install ffmpeg
+          # Use the physical Homebrew bin directory. Intake deliberately
+          # rejects symlinks and redirected paths for local processing.
+          tool_dir="$(cd "$(brew --prefix ffmpeg)/bin" && pwd -P)"
+          for name in ffmpeg ffprobe; do
+            test -x "$tool_dir/$name" && test ! -L "$tool_dir/$name" || exit 1
+          done
+          echo "$tool_dir" >> "$GITHUB_PATH"
 
       - name: 安装 FFmpeg（Windows）
         if: runner.os == 'Windows'
