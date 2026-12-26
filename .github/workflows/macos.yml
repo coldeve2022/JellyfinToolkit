@@ -19,6 +19,7 @@ jobs:
   macos:
     uses: ./.github/workflows/platform_tests.yml
     with:
-      os: macos-15-intel
+      # Intel 的 Homebrew 会从源码构建视频依赖，耗尽整项测试的时限。
+      os: macos-latest
       python: "3.12"
       ref: ${{ github.ref }}

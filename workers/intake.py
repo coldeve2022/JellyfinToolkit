@@ -62,4 +62,6 @@ class IntakeWorker(QThread):
             if outcome["error"]:
                 self.log.emit(outcome["error"])
             self.stats = {k: v for k, v in outcome.items() if k != "batch"}
+            if pipe.handoff and not self._stopped and outcome["status"] == "succeeded":
+                outcome["handoff"] = pipe.handoff
             self.result.emit(outcome)

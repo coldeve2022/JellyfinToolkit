@@ -159,6 +159,59 @@ def test_private_generation_explicit_review_reinspection_and_rollback(cli):
     assert OperationJournal().get(approved["operation_id"])["state"] == "rolled_back"
 
 
+@pytest.mark.parametrize("case", ["cancelled", "failed", "legacy", "invalid_proof", "changed_video"])
+def test_rollback_bound_to_the_actual_installation_and_current_media(cli, case):
+    cfg, row, batch, _, _ = cli
+    row["subtitle"] = subs.generate_item(cfg, row, batch, **KW)
+    row["subtitle"] = approved = subs.review_item(cfg, row, batch, **KW)
+    target = Path(approved["path"])
+    assert approved["install_verification"] == row["verification"]
+    assert approved["install_verification"]["identity"] is not row["verification"]["identity"]
+    if case == "legacy":
+        approved.pop("install_verification")
+    elif case == "invalid_proof":
+        approved["install_verification"]["ok"] = False
+        assert row["verification"]["ok"]
+    elif case == "changed_video":
+        video = Path(row["dst"])
+        old = video.stat()
+        video.write_bytes(b"x" * old.st_size)
+        os.utime(video, ns=(old.st_atime_ns, old.st_mtime_ns))
+        row["verification"] = {}
+    elif case == "failed":
+        row["verification"]["identity"].clear()
+        row["verification"]["ok"] = False
+    else:
+        row["verification"].clear()
+    if case in ("cancelled", "failed"):
+        for _ in range(2):
+            row["subtitle"] = read_one(cfg, row)
+            assert row["subtitle"]["state"] == "stale"
+            assert row["subtitle"]["operation_id"] == approved["operation_id"]
+    restored = subs.rollback_item(cfg, json.loads(json.dumps(row)), batch, **KW)
+    refuse = case in ("changed_video", "invalid_proof")
+    assert restored["ok"] is not refuse and target.exists() == refuse
+    state = OperationJournal().get(approved["operation_id"])["state"]
+    assert state == ("succeeded" if refuse else "rolled_back")
+
+
+def test_repeated_inventory_never_forgets_installed_subtitle_after_edit(cli):
+    cfg, row, batch, commands, _ = cli
+    row["subtitle"] = subs.generate_item(cfg, row, batch, **KW)
+    row["subtitle"] = approved = subs.review_item(cfg, row, batch, **KW)
+    target = Path(approved["path"])
+    new = CAPTION.replace("你好", "早安")
+    target.write_text(new, encoding="utf8")
+    for _ in range(3):
+        row["subtitle"] = current = read_one(cfg, row)
+        assert current["state"] == "stale" and not current["can_review"]
+        for key in ("operation_id", "candidate_path", "subtitle_identity", "install_verification"):
+            assert current[key] == approved[key]
+    assert subs.generate_item(cfg, row, batch, **KW) == current and len(commands) == 2
+    assert not subs.rollback_item(cfg, row, batch, **KW)["ok"]
+    assert target.read_text(encoding="utf8") == new
+
+
 @pytest.mark.parametrize("mode", ["empty", "nonzero", "missing", "overflow"])
 def test_invalid_cli_result_not_installable(cli, mode):
     cfg, row, batch, _, args = cli

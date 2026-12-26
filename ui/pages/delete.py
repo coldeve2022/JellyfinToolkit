@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QTableWidget,
     QTableWidgetItem,
+    QStackedWidget,
     QHeaderView,
     QAbstractItemView,
     QFileDialog,
@@ -75,8 +76,8 @@ class DeletePage(QWidget):
 
     def _setup_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 20, 20, 20)
-        root.setSpacing(10)
+        root.setContentsMargins(14, 12, 14, 8)
+        root.setSpacing(7)
 
         root.addWidget(PageHeader("删除暂存", "确认归档后，文件会移入隔离区。可在任务中心恢复。"))
         self.btn_load = QPushButton("加载建议")
@@ -136,16 +137,10 @@ class DeletePage(QWidget):
         # 手动添加
         manual = QWidget()
         ml = QVBoxLayout(manual)
-        row = QHBoxLayout()
         btn_add = QPushButton("添加文件")
         btn_add.clicked.connect(self._add_files)
-        row.addWidget(btn_add)
         btn_add_dir = QPushButton("添加文件夹")
         btn_add_dir.clicked.connect(self._add_dir)
-        row.addWidget(btn_add_dir)
-        row.addStretch()
-        row.addWidget(QLabel("也可直接拖入文件或文件夹"))
-        ml.addLayout(row)
         self.manual_list = DragDropListWidget()
         self.manual_list.paths_changed.connect(self._sync_manual_paths)
         self.manual_list.files_dropped.connect(self._add_paths)
@@ -175,7 +170,13 @@ class DeletePage(QWidget):
         ))
         row.addWidget(self.selection_menu)
         row.addWidget(self.btn_del_sel)
-        root.addWidget(self.selection_bar)
+        # Keep the tab strip under the pointer across all three modes.
+        self._list_tools = QStackedWidget()
+        self._list_tools.addWidget(self.selection_bar)
+        self.journal_search = TableSearch([self.journal_tab])
+        self.journal_search.input.setPlaceholderText("搜索归档时间、原因或路径")
+        self._list_tools.addWidget(self.journal_search)
+        root.addWidget(self._list_tools)
         root.addWidget(tabs, 1)
         self.log = LogPanel()
         self.logs = Disclosure("操作日志", self.log)
@@ -185,7 +186,17 @@ class DeletePage(QWidget):
         self._action_footer = ActionBar(
             self.btn_load, more=(self.btn_ai, self.override), progress=self.progress
         )
-        root.addWidget(self._action_footer)
+        self._action_stack = QStackedWidget()
+        self._action_stack.addWidget(self._action_footer)
+        manual_actions = ActionBar(btn_add, secondary=(btn_add_dir,))
+        manual_actions.set_leading(QLabel("也可直接拖入文件或文件夹"))
+        self._action_stack.addWidget(manual_actions)
+        refresh = QPushButton("刷新记录")
+        refresh.clicked.connect(self._refresh_journal)
+        history_actions = ActionBar(refresh)
+        history_actions.set_leading(QLabel("归档文件可在任务中心恢复。"))
+        self._action_stack.addWidget(history_actions)
+        root.addWidget(self._action_stack)
         self.scope_controls = (self.btn_load,)
 
         tabs.currentChanged.connect(self._sync_tab)
@@ -211,8 +222,8 @@ class DeletePage(QWidget):
         self.btn_ai.setEnabled(any_visible and not manual)
 
     def _sync_tab(self, index):
-        self._action_footer.setVisible(index == 0)
-        self.selection_bar.setVisible(index != 2)
+        self._action_stack.setCurrentIndex(index)
+        self._list_tools.setCurrentIndex(1 if index == 2 else 0)
         self.override.setEnabled(index == 0 and bool(getattr(self, "_ai_keep_nums", None)))
         self.btn_del_all.setText("归档全部手动项…" if index == 1 else "归档全部可见项…")
         self._sync_selection()

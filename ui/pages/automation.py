@@ -176,8 +176,7 @@ class AutomationPage(QWidget):
         self.sections.setCurrentIndex(1)
         if not paths:
             return True
-        self.intake.direct.setChecked(False)
-        return self.intake.receive(paths)
+        return self.intake.receive(paths, from_library=True)
 
     def _options(self, apply_all: bool) -> dict:
         return {

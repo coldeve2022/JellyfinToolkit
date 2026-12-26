@@ -35,7 +35,7 @@ ROUTES = (
     Route("db_tools", "DBToolsPage", "db", "数据库工具", "管理与维护"),
     Route("merge", "MergePage", "merge", "分集合并", "视频处理"),
     Route("automation", "AutomationPage", "flow", "自动化工作台", "管理与维护",
-          "工作流 新片入库 LTX 映简 单独压缩 安全清理", True),
+          "工作流 新片入库 LTX 映简 单独压缩 文件校验 字幕盘点 继续批次 批次收尾 安全清理 配对入库", True),
     Route("settings", "SettingsPage", "settings", "设置", "", "主题 连接 服务器 用户 配置 减少动态效果"),
     Route("tasks", "TaskCenterPage", "tasks", "任务中心", "", "历史 日志 备份 恢复 进度"),
 )

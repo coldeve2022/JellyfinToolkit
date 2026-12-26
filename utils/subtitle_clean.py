@@ -30,6 +30,8 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Optional
 
+from utils.media_types import DEFAULT_VIDEO_EXTENSIONS
+
 __all__ = [
     "SUPPORTED_FORMATS",
     "DEFAULT_MAX_DURATION",
@@ -469,12 +471,13 @@ class SubtitleIndex:
         self._should_stop = should_stop or (lambda: False)
         self._strict = strict
 
-    def matches(self, folder, stem, formats):
+    def _snapshot(self, folder):
         if self._should_stop():
             raise InterruptedError("字幕扫描已取消")
         key = os.path.normcase(os.path.abspath(folder))
         if key not in self._folders:
             names = {}
+            videos = set()
             try:
                 with os.scandir(folder) as entries:
                     for entry in entries:
@@ -492,6 +495,8 @@ class SubtitleIndex:
                                 raise
                             continue
                         name = path.stem
+                        if path.suffix.lower() in DEFAULT_VIDEO_EXTENSIONS:
+                            videos.add(os.path.normcase(name))
                         prefixes = [name[:i] for i, char in enumerate(name) if char == "."]
                         for prefix in [name, *prefixes]:
                             names.setdefault(prefix, []).append(path)
@@ -500,8 +505,26 @@ class SubtitleIndex:
                     self._strict and not isinstance(exc, (FileNotFoundError, NotADirectoryError))
                 ):
                     raise
-            self._folders[key] = names
-        return [p for p in self._folders[key].get(stem, ()) if p.suffix.lower().lstrip(".") in formats]
+            self._folders[key] = names, videos
+        return self._folders[key]
+
+    def matches(self, folder, stem, formats):
+        names, _ = self._snapshot(folder)
+        return [p for p in names.get(stem, ()) if p.suffix.lower().lstrip(".") in formats]
+
+    def belongs_to_sibling(self, video, subtitle):
+        """Use the video directory, even for a shared output or Subs directory."""
+        token = subtitle.stem
+        if token == video.stem:
+            return False
+        _, videos = self._snapshot(video.parent)
+        # The prefix index already established a dotted match. Only remove
+        # matches owned by a longer *file*, never guess which tags are languages.
+        while len(token) > len(video.stem):
+            if os.path.normcase(token) in videos:
+                return True
+            token = token.rpartition(".")[0]
+        return False
 
 
 def find_subtitles(video_path, formats=("srt",), output_dir: Optional[str] = None, *, index=None) -> list:
@@ -516,7 +539,8 @@ def find_subtitles(video_path, formats=("srt",), output_dir: Optional[str] = Non
     这里曾经**只硬编码了 ``zh``**（`video.zh.srt`），于是 ``FC2-3127334-C.chs.srt``
     这类"明明有字幕"的会被判成没有 —— 用户实测撞到过：整个文件夹的视频全被
     标成"缺字幕"。语言标记的写法太多（chs/cht/chi/zho/sc/tc/zh-Hans/eng/jpn…），
-    **不能枚举，只能按"前缀 + 扩展名"匹配**。
+    **不能枚举，只能按"前缀 + 扩展名"匹配**。同目录有多个匹配的视频时，以最长的
+    真实视频名为准，例如同时有 film.mp4 和 film.2.mkv 时，film.2.zh.srt 仅属于后者。
 
     Args:
         video_path: 视频路径
@@ -546,6 +570,9 @@ def find_subtitles(video_path, formats=("srt",), output_dir: Optional[str] = Non
     out, seen = [], set()
     for folder in folders:
         for f in index.matches(folder, stem, want):
+            # Intake's custom directory index already applies its own ownership rules.
+            if isinstance(index, SubtitleIndex) and index.belongs_to_sibling(video, f):
+                continue
             key = str(f).lower()
             if key not in seen:
                 seen.add(key)

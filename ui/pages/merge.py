@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QPlainTextEdit,
     QScrollArea,
+    QStackedWidget,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -359,13 +360,14 @@ class MergePage(QWidget):
             status=self.status_label, progress=self.progress,
             more=(self.btn_rediscover, None, self.btn_delete_checked),
         )
-        outer.addWidget(self._action_footer)
+        self._action_stack = QStackedWidget()
+        self._action_stack.addWidget(self._action_footer)
+        outer.addWidget(self._action_stack)
 
         rollback_box = QWidget()
         rb_layout = QVBoxLayout(rollback_box)
         self.rollback_hint = QLabel()
         self.rollback_hint.setWordWrap(True)
-        rb_layout.addWidget(self.rollback_hint)
         self.rollback_list = QListWidget()
         self.rollback_list.setToolTip(
             "勾选要恢复的原文件/同名 sidecar，点击下方按钮恢复到原始路径。"
@@ -374,7 +376,6 @@ class MergePage(QWidget):
         self.btn_rollback = QPushButton("恢复勾选文件…")
         self.btn_rollback.setEnabled(False)
         self.btn_rollback.clicked.connect(self._rollback_selected)
-        rb_layout.addWidget(self.btn_rollback)
         self.rollback_list.itemChanged.connect(self._update_rollback_button)
 
         repair_box = QWidget()
@@ -417,11 +418,19 @@ class MergePage(QWidget):
         self.repair_status_label = QLabel("尚未读取合并记录。")
         self.repair_status_label.setWordWrap(True)
         self.repair_status_label.setProperty("cssClass", "muted-label")
-        repair_layout.addWidget(self.repair_status_label)
-        repair_layout.addWidget(self.btn_repair_start)
         self.repair_list.itemChanged.connect(self._update_repair_buttons)
         self.tabs.addTab(repair_box, "旧合并修复")
         self.tabs.addTab(rollback_box, "备份恢复")
+        # Size the footer for all modes. Maintenance controls replace the merge
+        # actions in place, without stretching the list or moving its tabs.
+        maintenance_panel = QWidget()
+        panel = QVBoxLayout(maintenance_panel)
+        panel.setContentsMargins(0, 0, 0, 0)
+        self._maintenance_tools = QStackedWidget()
+        self._maintenance_tools.addWidget(ActionBar(self.btn_repair_start, status=self.repair_status_label))
+        self._maintenance_tools.addWidget(ActionBar(self.btn_rollback, status=self.rollback_hint))
+        panel.addWidget(self._maintenance_tools)
+        self._action_stack.addWidget(maintenance_panel)
         self.maintenance = QWidget()
         maintenance_row = QHBoxLayout(self.maintenance)
         maintenance_row.setContentsMargins(0, 0, 0, 0)
@@ -432,13 +441,14 @@ class MergePage(QWidget):
         self.maintenance_stop = QPushButton("停止")
         self.maintenance_stop.clicked.connect(self._stop)
         maintenance_row.addWidget(self.maintenance_stop)
-        outer.addWidget(self.maintenance)
+        panel.addWidget(self.maintenance)
         self.maintenance.hide()
         self.tabs.currentChanged.connect(self._switch_tab)
 
     def _switch_tab(self, index):
-        self._action_footer.setVisible(index == 0)
-        self.maintenance.setVisible(index != 0 and self.btn_stop.isEnabled())
+        if index:
+            self._maintenance_tools.setCurrentIndex(index - 1)
+        self._action_stack.setCurrentIndex(1 if index else 0)
         if index == 2:
             self._sync_archives()
 
@@ -464,7 +474,7 @@ class MergePage(QWidget):
 
     def _set_stop_enabled(self, enabled):
         self.btn_stop.setEnabled(enabled)
-        self.maintenance.setVisible(self.tabs.currentIndex() != 0 and enabled)
+        self.maintenance.setVisible(enabled)
 
     def _rediscover_pending(self) -> None:
         """手动重新发现未替换合并，用于合并文件是在本软件之外生成/移动的情况。"""

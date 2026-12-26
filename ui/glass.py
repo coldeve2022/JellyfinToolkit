@@ -33,7 +33,7 @@ class Workspace(QWidget):
 
 
 class _Spring(QAbstractAnimation):
-    """Closed-form damped spring. Re-aiming preserves position and velocity."""
+    """A critically damped highlight. Reversing direction never overshoots."""
 
     def __init__(self, owner):
         super().__init__(owner)
@@ -41,26 +41,34 @@ class _Spring(QAbstractAnimation):
         self._start = self._speed = 0.0
 
     def duration(self):
-        return 450
+        return 310
+
+    def settle(self):
+        self.stop()
+        self.x, self.velocity = self.target, 0.0
+        self.parent().update()
 
     def move_to(self, target, snap):
-        self.stop()
-        self.target = target
-        if snap:
-            self.x, self.velocity = target, 0.0
-            self.parent().update()
+        if not snap and target == self.target and self.state() == self.State.Running:
             return
-        self._start, self._speed = self.x, self.velocity
+        self.target = target
+        distance = target - self.x
+        if snap or abs(distance) < .25:
+            self.settle()
+            return
+        self.stop()
+        self._start = self.x
+        # Retain velocity only while moving toward the new destination.
+        self._speed = distance * max(0.0, min(28.0, self.velocity / distance))
         self.start()
 
     def updateCurrentTime(self, ms):
         t = ms / 1000.0
         a = self._start - self.target
-        b = (self._speed + 19 * a) / 12
-        co, si, decay = math.cos(12*t), math.sin(12*t), math.exp(-19*t)
-        amount = a*co + b*si
-        self.x = self.target + amount*decay
-        self.velocity = decay * (12*(b*co - a*si) - 19*amount)
+        b = self._speed + 28 * a
+        decay = math.exp(-28 * t)
+        self.x = self.target + (a + b * t) * decay
+        self.velocity = (self._speed - 28 * b * t) * decay
         if ms >= self.duration():
             self.x, self.velocity = self.target, 0.0
         self.parent().update()
@@ -84,6 +92,8 @@ class GlassTabs(QTabBar):
             center = QRectF(self.tabRect(index)).center().x()
             self._spring.move_to(center, snap or not self.isVisible()
                                  or self.window().property("reduceMotion"))
+        else:
+            self._spring.settle()
 
     def tabSizeHint(self, index):
         size = super().tabSizeHint(index)
@@ -98,8 +108,14 @@ class GlassTabs(QTabBar):
         super().showEvent(event)
         self._retarget(self.currentIndex(), True)
 
+    def hideEvent(self, event):
+        self._spring.settle()
+        super().hideEvent(event)
+
     def mouseMoveEvent(self, event):
         super().mouseMoveEvent(event)
+        if self.window().property("reduceMotion"):
+            return
         self._pointer = event.position()
         self.update()
 
@@ -144,6 +160,8 @@ class GlassTabs(QTabBar):
             p.setBrush(light)
             p.drawRoundedRect(surface, 20, 20)
         for i in range(self.count()):
+            if not self.isTabVisible(i):
+                continue
             font = self.font()
             font.setBold(i == self.currentIndex())
             p.setFont(font)
@@ -224,6 +242,12 @@ class _Highlight(QWidget):
         if self._level == 0:
             self.hide()
 
+    def cancel(self):
+        self._fade.stop()
+        self._pulse.stop()
+        self._level = self._pressure = 0.0
+        self.hide()
+
     def paintEvent(self, event):
         if self.window().property("reduceMotion") or not self.parentWidget().isEnabled():
             return
@@ -265,10 +289,18 @@ class ButtonFeedback(QObject):
         surface = getattr(button, "_glass_light", None)
         if kind == QEvent.Hide or button.window().property("reduceMotion"):
             if surface is not None:
-                surface.hide()
+                surface.cancel()
             return False
         if surface is None and kind != QEvent.Leave:
             surface = button._glass_light = _Highlight(button)
         if surface is not None:
             surface.react(event)
         return False
+
+
+def settle_feedback(container):
+    """Finish live control feedback immediately when Reduce Motion is enabled."""
+    for spring in container.findChildren(_Spring):
+        spring.settle()
+    for light in container.findChildren(_Highlight):
+        light.cancel()

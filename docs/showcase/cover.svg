@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 274" width="1280" height="274" role="img" aria-labelledby="title desc">
+  <title id="title">Jellyfin Toolkit</title>
+  <desc id="desc">Jellyfin 与 Emby 媒体库整理工具。三层蓝色影片卡片映出日落下的山和湖。</desc>
+  <defs>
+    <linearGradient id="night" x2="1" y2=".3">
+      <stop stop-color="#081830"/><stop offset=".5" stop-color="#112956"/><stop offset="1" stop-color="#313987"/>
+    </linearGradient>
+    <radialGradient id="blue">
+      <stop stop-color="#069fff" stop-opacity=".78"/><stop offset="1" stop-color="#1260ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="lilac">
+      <stop stop-color="#ae93ff" stop-opacity=".95"/><stop offset="1" stop-color="#7652ff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ray" x2=".85" y2="1">
+      <stop stop-color="#79faff" stop-opacity="0"/><stop offset=".5" stop-color="#45e8ff" stop-opacity=".45"/><stop offset="1" stop-color="#4e88ff" stop-opacity=".05"/>
+    </linearGradient>
+    <linearGradient id="sky" x2=".96" y2=".75">
+      <stop stop-color="#7af5ff"/><stop offset=".48" stop-color="#5ba3ff"/><stop offset=".82" stop-color="#9582f6"/><stop offset="1" stop-color="#f9a4dc"/>
+    </linearGradient>
+    <linearGradient id="rim" x2=".96" y2=".86">
+      <stop stop-color="white"/><stop offset=".41" stop-color="#b4faff" stop-opacity=".7"/><stop offset=".65" stop-color="#c7afff" stop-opacity=".5"/><stop offset="1" stop-color="white"/>
+    </linearGradient>
+    <linearGradient id="lake" x2=".1" y2="1">
+      <stop stop-color="#317dde"/><stop offset="1" stop-color="#233c9c"/>
+    </linearGradient>
+    <linearGradient id="ink">
+      <stop stop-color="#fff"/><stop offset="1" stop-color="#caf4ff"/>
+    </linearGradient>
+    <linearGradient id="fade">
+      <stop stop-color="#7ccfff" stop-opacity="0"/><stop offset=".55" stop-color="#8fe7ff" stop-opacity=".95"/><stop offset="1" stop-color="#dfd8ff" stop-opacity=".12"/>
+    </linearGradient>
+    <clipPath id="outer"><rect width="1280" height="274" rx="28"/></clipPath>
+    <clipPath id="frame"><rect width="276" height="164" rx="24"/></clipPath>
+  </defs>
+  <g clip-path="url(#outer)">
+    <rect width="1280" height="274" fill="url(#night)"/>
+    <ellipse cx="812" cy="282" rx="539" ry="355" fill="url(#blue)"/>
+    <ellipse cx="1217" cy="36" rx="441" ry="372" fill="url(#lilac)"/>
+    <path d="M475 291C761 264 808 27 1134 54Q1277 67 1330 127V301Z" fill="url(#ray)" opacity=".85"/>
+    <g fill="none" stroke="url(#fade)">
+      <path d="M461 299C767 266 810 19 1134 54Q1277 67 1330 127"/>
+      <path d="M440 252C833 272 828 -66 1365 25" opacity=".45"/>
+      <path d="M335 304C931 286 1032 232 1317 6" stroke-width="2"/>
+      <path d="M312 318C897 289 1117 268 1303 136" opacity=".52"/>
+    </g>
+    <g fill="#d1f2ff">
+      <circle cx="713" cy="112" r="3"/><circle cx="1201" cy="113" r="4"/><circle cx="786" cy="45" r="2"/>
+      <circle cx="660" cy="193" r="1.7"/><circle cx="1197" cy="227" r="2"/><circle cx="1130" cy="35" r="1.6"/>
+    </g>
+    <g transform="translate(779 73) rotate(-13 138 82)" stroke="url(#rim)" stroke-width="2">
+      <rect width="276" height="164" rx="24" fill="#5ffaff" fill-opacity=".35"/>
+      <path d="M24 20H248" stroke="white" opacity=".7" stroke-width="6" stroke-linecap="round" stroke-dasharray="10 14"/>
+    </g>
+    <g transform="translate(820 49) rotate(-5 138 82)" stroke="url(#rim)" stroke-width="2">
+      <rect width="276" height="164" rx="24" fill="#92c5ff" fill-opacity=".5"/>
+      <path d="M24 20H248" stroke="white" opacity=".7" stroke-width="6" stroke-linecap="round" stroke-dasharray="10 14"/>
+    </g>
+    <g transform="translate(865 65) rotate(7 138 82)">
+      <g clip-path="url(#frame)">
+        <rect width="276" height="164" fill="url(#sky)"/>
+        <circle cx="208" cy="54" r="38" fill="#ffeed2" opacity=".19"/>
+        <circle cx="208" cy="54" r="25" fill="#ffde9a"/>
+        <path d="M-10 94L28 57L45 65L80 38L117 72L158 52L183 70L217 60L251 80L286 61V175H-10" fill="#4d60cb" opacity=".67"/>
+        <path d="M-4 79L34 84L86 62L147 94L185 76L239 57L280 41V177H-4Z" fill="#324bbb" opacity=".85"/>
+        <path d="M-5 54L74 84L101 80L165 100L260 72L285 64V172H-5Z" fill="#19368a"/>
+        <path d="M-2 99L136 106L279 87V173H-2Z" fill="url(#lake)"/>
+        <path d="M173 106H242M152 111H221M185 117H238M198 123H227" fill="none" stroke="#74e3ff" stroke-width="2" opacity=".52" stroke-linecap="round"/>
+        <path d="M-1 92L50 107L84 110L108 121L35 133L-1 131Z" fill="#0b2b75"/>
+        <path d="M0 0H214L65 164H0Z" fill="white" opacity=".08"/>
+        <rect x="0" y="131" width="276" height="33" fill="#0a2267" fill-opacity=".62"/>
+        <path d="M25 147H251" stroke="#8daeff" stroke-width="4" stroke-linecap="round"/>
+        <path d="M25 147H113" stroke="#96f4ff" stroke-width="4" stroke-linecap="round"/>
+        <circle cx="113" cy="147" r="5" fill="#fff"/>
+      </g>
+      <rect width="276" height="164" rx="24" stroke="url(#rim)" stroke-width="2.5" fill="none"/>
+      <circle cx="137" cy="72" r="35" fill="#12357c" fill-opacity=".34" stroke="white" stroke-opacity=".76" stroke-width="1.5"/>
+      <path d="M128 55Q124 53 124 59V86Q124 92 129 89L153 75Q158 72 153 69Z" fill="#fff"/>
+    </g>
+    <g font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Arial, sans-serif">
+      <text x="65" y="139" font-size="85" font-weight="700" letter-spacing="-3.7" fill="url(#ink)">Jellyfin Toolkit</text>
+      <text x="69" y="205" font-size="31" font-weight="500" letter-spacing="1" fill="#c4ddff" font-family="'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif">Jellyfin 与 Emby 媒体库整理工具</text>
+    </g>
+  </g>
+</svg>

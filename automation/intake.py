@@ -17,8 +17,22 @@ PHASES = {
     "paired": "核对清单", "ready": "待压缩", "planned": "确认压缩", "monitor": "重连映简",
     "verify": "复查成片", "subtitles": "字幕复核", "cleanup": "核对清理",
     "done": "已收尾", "attention": "需核对", "rolled_back": "已撤回",
+    "filecheck": "文件校验", "inventory": "字幕盘点", "checked": "校验结果",
+}
+CHECKS = {"filecheck", "inventory"}
+STARTS = CHECKS | {"scan", "direct"}
+# Each tuple is (display name, offer compression, inspect subtitles).
+# Matching is always a read-only first step. A library write always keeps verification.
+ROUTES = {
+    "full": ("入库 → 压缩 → 校验 → 字幕", True, True),
+    "original": ("入库 → 校验 → 字幕", False, True),
+    "compact": ("入库 → 压缩 → 校验", True, False),
+    "verify_only": ("入库 → 校验", False, False),
+    "pair": ("只做配对，导出清单", False, False),
 }
 ACTIONS = {
+    "filecheck": "本地文件校验", "inventory": "本地字幕盘点", "route": "调整入库步骤",
+    "handoff": "复查缺字幕文件",
     "scan": "扫描与配对", "direct": "检查压缩输入", "choose": "核对候选",
     "apply": "原位入库与打标", "prepare": "准备压缩计划", "compress": "执行压缩",
     "reconnect": "重连映简", "verify": "校验成片与盘点字幕", "generate": "生成待审字幕",
@@ -32,7 +46,8 @@ SUB_LABELS = {
     "missing": "缺字幕", "review": "需人工复核", "approved": "已确认", "verified": "已核验",
     "failed": "生成失败", "stale": "文件已变化", "only_other": "仅其他语言",
 }
-KINDS = dict(matched="替换旧版", unmatched="新片打标", same="同尺寸跳过", suspected="疑似重复",
+KINDS = dict(filecheck="文件校验", inventory="字幕盘点",
+             matched="替换旧版", unmatched="新片打标", same="同尺寸跳过", suspected="疑似重复",
              blocked="暂不可处理", direct="单独压缩")
 
 
@@ -92,15 +107,41 @@ class Store:
                        " PRIMARY KEY(batch,position))")
             yield db
 
-    def recent(self):
+    def recent(self, stage=""):
         if not self.path.exists():
             return []
+        owner = monitor_owner()
         with self._open() as db:
-            return [(key, date, phase, title)
-                    for key, date, phase, title in db.execute(
-                        "SELECT id,updated,json_extract(meta,'$.phase'),json_extract(meta,'$.title') "
-                        "FROM batches ORDER BY updated DESC,rowid DESC")
-                    if valid_id(key)]
+            result = []
+            for key, date, phase, title, direct, backend, inflight in db.execute(
+                    "SELECT id,updated,json_extract(meta,'$.phase'),json_extract(meta,'$.title'),"
+                    "json_extract(meta,'$.direct'),json_extract(meta,'$.backend'),"
+                    "json_extract(meta,'$.inflight') "
+                    "FROM batches ORDER BY updated DESC,rowid DESC"):
+                if not valid_id(key) or phase not in PHASES:
+                    continue
+                if phase == "planned" and backend == "yingjian" and key == owner:
+                    phase = "monitor"
+                if stage:
+                    stages = set()
+                    if phase == "monitor":
+                        stages.add("compress")
+                    elif not inflight:
+                        if phase == "paired" and not direct:
+                            stages.add("apply")
+                        if (phase == "paired" and direct) or phase in ("ready", "planned"):
+                            stages.add("compress")
+                        if (phase in ("ready", "verify", "checked", "cleanup", "subtitles") or
+                                (not direct and phase == "planned" and backend == "local")):
+                            stages.add("verify")
+                        if phase == "subtitles":
+                            stages.add("subtitles")
+                        if phase in ("verify", "checked", "subtitles", "cleanup", "attention"):
+                            stages.add("finish")
+                    if stage not in stages:
+                        continue
+                result.append((key, date, phase, title))
+            return result
 
     def load(self, key):
         if not valid_id(key) or not self.path.exists():
@@ -152,6 +193,11 @@ class Store:
 
 def summary(batch):
     rows = batch["rows"]
+    if batch["phase"] in CHECKS:
+        states = [r.get("subtitle", {}).get("state") for r in rows]
+        return {"文件": len(rows), "文件通过": sum(r["stage"] == "checked" for r in rows),
+                "异常": sum(r["stage"] == "bad" for r in rows), "缺字幕": states.count("missing"),
+                "字幕复核": states.count("review")}
     return {
         "文件": len(rows), "已入库": sum(bool(r.get("library_undo")) and r.get("stage") != "rolled_back" for r in rows),
         "压缩通过": sum(r.get("compression", {}).get("state") == "verified" for r in rows),
@@ -176,7 +222,9 @@ def describe(row):
 
 def report(batch):
     """Path-free summary for sharing. Full paths remain in the private workspace."""
-    lines = ["# " + ("单独压缩" if batch["direct"] else "新片入库") + " · " + batch["id"][:8],
+    title = (PHASES[batch["phase"]] if batch["phase"] in CHECKS else
+             "单独压缩" if batch["direct"] else "新片入库 · " + ROUTES[batch.get("route", "full")][0])
+    lines = ["# " + title + " · " + batch["id"][:8],
              "", batch["updated"] + " · " + PHASES[batch["phase"]], "",
              "　".join(f"{k} {v}" for k, v in summary(batch).items()), "",
              "| 序号 | 操作 | 成片阶段 | 压缩 | 字幕 |", "|---:|---|---|---|---|"]
@@ -194,12 +242,15 @@ def report(batch):
                 if c.get("state") == "verified" and not c.get("rolled_back"))
     if saved:
         lines.append(f"成片体积合计减少 {saved / 1048576:.1f} MiB，备份占用空间另计。")
-    lines.extend(["", "已收尾仅表示用户结束本批次。未校验、已跳过和需要复核的条目不算作通过。"])
+    if batch["phase"] in CHECKS:
+        lines.extend(["", "仅检查本地文件，库内记录与播放数据另行核对。"])
+    elif batch["phase"] == "done":
+        lines.extend(["", "已收尾仅表示用户结束本批次。未校验、已跳过和需要复核的条目不算作通过。"])
     return "\n".join(lines) + "\n"
 
 
 def stage_label(row):
-    return {"candidate": "待核对", "ignored": "保留不动", "applied": "已入库", "direct": "已选",
+    return {"candidate": "待核对", "ignored": "保留不动", "applied": "已入库", "direct": "已选", "checked": "文件通过",
             "verified": "通过", "bad": "未通过", "failed": "失败", "rolled_back": "已撤回",
             "processing": "需检查现场"}.get(row.get("stage"), "未执行")
 
@@ -228,6 +279,8 @@ def _direct(inputs, cfg, cancel, log):
 
 
 def clearance(batch):
+    if batch["phase"] in CHECKS or batch.get("direct") or not ROUTES[batch.get("route", "full")][2]:
+        return []
     return [row for row in batch["rows"] if row.get("stage") == "verified"
             and row.get("verification", {}).get("ok") is True
             and row.get("compression", {}).get("state") == "verified"
@@ -258,6 +311,7 @@ class Pipeline:
         self.batch = None
         self.changed = False
         self.problems = []
+        self.handoff = []
 
     def progress(self, percent):
         self.notify(dict(phase=ACTIONS[self.action], detail="", progress=percent))
@@ -266,12 +320,28 @@ class Pipeline:
         if self.cancel():
             raise InterruptedError("已停止，已完成的项目有独立记录。")
 
-    def execute(self, action, batch_id, *, revision=0, inputs=(), ids=(), backend="local", index=None):
+    def execute(self, action, batch_id, *, revision=0, inputs=(), ids=(), backend="local", index=None,
+                route="full"):
         from automation import intake_library as lib
         self.action = action
         if not valid_id(batch_id):
             raise ValueError("无效批次。")
         self.folder = self.store.root / batch_id
+        if route not in ROUTES:
+            raise ValueError("请选择已有的入库流程。")
+        if action in CHECKS:
+            from automation.intake_checks import scan
+            rows = scan(self.cfg, inputs, subtitles=action == "inventory", cancel=self.cancel,
+                        log=self.log, notify=self.notify)
+            self._check()
+            if not rows:
+                raise ValueError("没有可检查的本地视频。请核对下载状态、路径和排除规则。")
+            self.batch = dict(id=batch_id, title=Path(inputs[0]).name or "本地文件",
+                              created=stamp(), phase=action, rows=rows, direct=False,
+                              context=context(self.cfg, True), inputs=list(inputs))
+            self.store.save(self.batch)
+            self.problems.extend(r["error"] for r in rows if r.get("error"))
+            return
         if action in ("scan", "direct"):
             direct = action == "direct"
             rows = (_direct(inputs, self.cfg, self.cancel, self.log) if direct else
@@ -285,7 +355,8 @@ class Pipeline:
                 row.update(stage="candidate")
             self.batch = dict(id=batch_id, title=Path(inputs[0]).name or "本地文件",
                               created=stamp(), phase="paired", rows=rows, direct=direct,
-                              context=context(self.cfg, direct), backend=backend, inputs=list(inputs))
+                              context=context(self.cfg, direct), backend=backend, inputs=list(inputs),
+                              route="full" if direct else route)
             self.store.save(self.batch)
             self.log("只读扫描完成。可处理 %d / %d 项。" % (sum(r["eligible"] for r in rows), len(rows)))
             return
@@ -297,11 +368,20 @@ class Pipeline:
             return
         if b["rev"] != revision:
             raise ValueError("批次已变化，请重新审阅清单。")
+        if action == "handoff" and b["phase"] == "inventory":
+            return self._handoff(ids)
+        if b["phase"] in CHECKS:
+            raise ValueError("本地检查记录只供查看。请新建独立的处理批次。")
         if b["context"] != context(self.cfg, b["direct"]) and action != "reconnect":
             raise ValueError("媒体库来源、观看用户或分析范围已改变，请恢复原设置或重新扫描。")
         phase = b["phase"]
+        plan_name = b.get("route", "full")
+        if plan_name not in ROUTES:
+            raise ValueError("批次的步骤记录无效。")
+        _, compress, inventory = ROUTES[plan_name]
         allowed = {
-            "paired": {"choose", "prepare" if b["direct"] else "apply"},
+            "paired": {"prepare"} if b["direct"] else {"choose", "route", "apply"},
+            "checked": {"verify", "rollback", "finish"},
             "ready": {"prepare", "verify", "rollback"},
             "planned": {"compress", "rollback", "verify", "finish"},
             "monitor": {"reconnect"},
@@ -314,12 +394,21 @@ class Pipeline:
         }
         if action not in allowed[phase] or (b["direct"] and action in {"verify", "apply", "clean"}):
             raise ValueError("当前步骤已变化，请重新核对。")
-        if b.get("inflight") and action not in {"reconnect", "finish"}:
+        if plan_name == "pair" and action not in {"choose", "route"}:
+            raise ValueError("只做配对的批次请先调整入库步骤。")
+        if not compress and action in {"prepare", "compress"}:
+            raise ValueError("此流程保留原画质。")
+        if not inventory and action in {"generate", "approve", "clean", "preview"}:
+            raise ValueError("此流程保留备份，不执行字幕和隔离操作。")
+        if b.get("inflight") and action != "reconnect":
             raise ValueError("上一步意外中断，请先核对磁盘和操作日志，不自动重试。")
         self._check()
         rows = b["rows"]
         chosen = [i for i, r in enumerate(rows) if r["id"] in ids]
-        if action == "choose":
+        if action == "route":
+            b["route"] = route
+            self.store.save(b, [])
+        elif action == "choose":
             if len(chosen) != 1 or b["direct"]:
                 raise ValueError("请选择一条有候选的记录。")
             i, = chosen
@@ -337,7 +426,8 @@ class Pipeline:
                 self._each(chosen, self._apply)
             finally:
                 if not b.get("inflight"):
-                    b["phase"] = "ready" if any(r["stage"] == "applied" for r in rows) else "attention"
+                    if any(r["stage"] == "applied" for r in rows):
+                        b["phase"] = "ready" if compress else "verify"
                     self.store.save(b, [])
         elif action == "prepare":
             if b["direct"]:
@@ -375,7 +465,7 @@ class Pipeline:
             self.store.save(b, [])
             self._each(targets, self._verify)
             valid = [rows[i] for i in targets if rows[i]["stage"] == "verified"]
-            if valid:
+            if valid and inventory:
                 from automation import intake_subtitles as subs
                 self._check()
                 found = subs.inspect(self.cfg, valid, cancel=self.cancel, log=self.log, progress=lambda _: None)
@@ -383,8 +473,12 @@ class Pipeline:
                 for row in valid:
                     row["subtitle"] = found[row["id"]]
                 b["phase"] = "subtitles"
+            elif valid:
+                b["phase"] = "checked"
             self.store.save(b)
         elif action in ("generate", "approve"):
+            if not chosen or len(chosen) != len(ids) or (action == "approve" and len(chosen) != 1):
+                raise ValueError("请核对字幕清单，每次仅确认一条字幕。")
             self._each(chosen, self._subtitle)
         elif action == "preview":
             from automation import intake_compression as comp
@@ -424,6 +518,23 @@ class Pipeline:
         elif action == "finish":
             b["phase"] = "done"
             self.store.save(b, [])
+
+    def _handoff(self, ids):
+        """Re-probe selected missing files, including embedded tracks, before queueing."""
+        from automation.intake_checks import scan
+        wanted = set(ids)
+        original = {r["id"]: r for r in self.batch["rows"] if r["id"] in wanted
+                    and r["stage"] == "checked" and r.get("subtitle", {}).get("state") == "missing"}
+        if not original or len(original) != len(ids):
+            raise ValueError("请重新选择已确认缺字幕的视频。")
+        current = scan(self.cfg, [r["src"] for r in original.values()], subtitles=True,
+                       cancel=self.cancel, log=self.log, notify=self.notify)
+        self._check()
+        if ({r["id"] for r in current} != wanted or any(
+                r["stage"] != "checked" or r["subtitle"]["state"] != "missing"
+                or r["review_stamp"] != original[r["id"]]["review_stamp"] for r in current)):
+            raise ValueError("视频或字幕已变化，请重新盘点后再转交。")
+        self.handoff = [r["src"] for r in current]
 
     def _checkpoint(self, row=None):
         self.batch["inflight"] = self.action + (":" + row["id"] if row else "")
@@ -467,8 +578,15 @@ class Pipeline:
 
     def _verify(self, row):
         from automation import intake_library as lib
+        sub = row.get("subtitle") or {}
+        if sub.get("operation_id") and row.get("verification", {}).get("ok") is True:
+            # Older batches predate the separate installation receipt.
+            sub.setdefault("install_verification", dict(row["verification"]))
+        # A failed or interrupted recheck supersedes the previous pass.
+        row.update(stage="bad", verification={})
         result = lib.verify_item(self.cfg, row, cancel=self.cancel, log=self.log)
-        row.update(verification=result, stage="verified" if result.get("ok") is True else "bad")
+        row.update(verification=result, stage="verified" if result.get("ok") is True else "bad",
+                   reason=result.get("reason") or "成片已核验")
         if row["stage"] != "verified":
             raise ValueError(result.get("reason") or "未通过成片校验")
 

@@ -50,7 +50,8 @@ def test_navigation_routes_are_unique_and_reachable(shell, qtbot):
     shell._navigate(13)
     shell._navigate(13)
     assert [i for i, b in enumerate(shell._nav_buttons) if b.isChecked()] == [13]
-    qtbot.waitUntil(lambda: shell.stack._slide.state() == QAbstractAnimation.Stopped)
+    assert shell.stack.currentWidget().geometry() == shell.stack.contentsRect()
+    QTest.qWait(34)
     assert shell.stack.currentWidget().pos() == shell.stack.contentsRect().topLeft()
 
 
@@ -66,7 +67,7 @@ def test_media_settings_route_and_reduced_motion_keep_drafts(shell):
     page.reduce_motion.setChecked(True)
     assert not shell.cfg.reduce_motion
     shell._navigate(2)
-    assert shell.stack._slide.state() == QAbstractAnimation.Stopped
+    assert shell.stack.currentWidget().geometry() == shell.stack.contentsRect()
     assert shell._nav_buttons[2]._animation.state() == QAbstractAnimation.Stopped
     shell.open_media_settings()
     assert page.input_whisper_tool.text() == "unsaved-tool"

@@ -5,6 +5,7 @@ is still only a private candidate until the reviewed file and video are rechecke
 """
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 import os
 from pathlib import Path
@@ -97,7 +98,12 @@ def inspect(cfg, rows, *, cancel, log, progress):
             previous = row.get("subtitle") or {}
             # A read-only rescan must not lose the undo ID or silently convert a
             # pending manual decision into permission to run a second inference.
-            if previous.get("state") == "approved":
+            if previous.get("operation_id") and previous.get("state") != "approved":
+                # An installed subtitle is still our undo responsibility after
+                # a failed recheck. Never adopt another track or auto-approve it.
+                result = dict(previous, state="stale", can_review=False,
+                              reason="本批安装的字幕需核对，已保留原撤回记录")
+            elif previous.get("state") == "approved":
                 if (previous.get("media_identity") == row["verification"]["identity"]
                         and previous.get("path") == result.get("path")
                         and previous.get("subtitle_identity") == result.get("subtitle_identity")):
@@ -159,7 +165,7 @@ def generate_item(cfg, row, batch_dir, *, cancel, log):
     """Generate into an isolated workdir; no publication or automatic approval."""
     checkpoint(cancel)
     prior = row.get("subtitle") or {}
-    if prior.get("candidate") or prior.get("state") == "approved":
+    if prior.get("operation_id") or prior.get("candidate") or prior.get("state") == "approved":
         return dict(prior)
     try:
         current = _inspect_one(cfg, row, DirectoryIndex(cfg, cancel), cancel)
@@ -205,7 +211,7 @@ def review_item(cfg, row, batch_dir, *, cancel, log):
     """Call only after a human explicitly accepts the previewed track."""
     checkpoint(cancel)
     prior = row.get("subtitle") or {}
-    if prior.get("state") != "review" or prior.get("can_review") is not True:
+    if prior.get("operation_id") or prior.get("state") != "review" or prior.get("can_review") is not True:
         return dict(prior or _state("failed", "没有可批准的字幕"))
     try:
         video, duration = checked_video(cfg, row, cancel, full=True)
@@ -225,6 +231,9 @@ def review_item(cfg, row, batch_dir, *, cancel, log):
             raise Stale("候选字幕已变化或失效，请重新核对")
         _missing_now(cfg, row, cancel)
         target = video.with_suffix(".srt")
+        # Keep the installation snapshot independent of subsequent library
+        # checks. Only rollback may use this snapshot, never a new approval.
+        proof = deepcopy(row["verification"])
 
         def validate(_stage):
             _missing_now(cfg, row, cancel)
@@ -239,7 +248,8 @@ def review_item(cfg, row, batch_dir, *, cancel, log):
             return dict(prior, state="failed", reason=operation["error"], can_review=False)
         installed = dict(prior, state="approved", can_review=False, reason="已人工核对并安装同名字幕",
                          operation_id=operation["operation_id"], candidate_path=str(candidate),
-                         candidate_identity=identity, path=str(target))
+                         candidate_identity=identity, path=str(target),
+                         install_verification=proof, media_identity=list(proof["identity"]))
         try:
             saved, installed["subtitle_identity"] = read_track(target)
             if saved != raw:
@@ -262,7 +272,10 @@ def rollback_item(cfg, row, batch_dir, *, cancel, log):
     if not op_id:
         return dict(prior or _state("missing", "没有本批新增字幕"), ok=True, rolled_back=False)
     try:
-        video, _ = checked_video(cfg, row, cancel, full=True)
+        # Older batches only recorded the active verification. Never fall back
+        # to a newer proof if the recorded installation snapshot is invalid.
+        proof = prior.get("install_verification", row.get("verification"))
+        video, _ = checked_video(cfg, dict(row, verification=proof), cancel, full=True)
         target = video.with_suffix(".srt")
         candidate = _candidate_path(row, batch_dir, prior.get("candidate_path", ""))
         journal = OperationJournal()
@@ -270,14 +283,14 @@ def rollback_item(cfg, row, batch_dir, *, cancel, log):
         if (not op or op.get("kind") != "intake_subtitle" or op.get("target_existed") is not False
                 or op.get("move_source") or Path(op["source"]) != candidate
                 or Path(op["target"]) != target or prior.get("path") != str(target)
-                or prior.get("media_identity") != row["verification"]["identity"]):
+                or prior.get("media_identity") != proof["identity"]):
             raise Stale("字幕操作与本批记录不符，拒绝撤回")
         _, candidate_id = read_track(candidate)
         if candidate_id != prior.get("candidate_identity") or candidate_id[-1] != op["source_hash"]:
             raise Stale("候选版本已变化，拒绝撤回")
         if op["state"] != "rolled_back":
             _, installed_id = read_track(target)
-            if installed_id != prior.get("subtitle_identity"):
+            if installed_id != prior.get("subtitle_identity") or installed_id[-1] != op["source_hash"]:
                 raise Stale("安装后的字幕已修改，保留当前文件")
             result = journal.restore(op_id, should_stop=cancel)
             if not result["ok"]:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, Qt, QVariantAnimation, Signal, QTimer
+from PySide6.QtCore import QEasingCurve, QPointF, QRectF, Qt, QVariantAnimation, Signal, QTimer
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPen, QRadialGradient
 from PySide6.QtWidgets import QLineEdit, QPushButton, QSizePolicy, QStackedWidget, QWidget
 
@@ -107,6 +107,10 @@ class NavigationRail(QWidget):
         super().resizeEvent(event)
         self.select(self.selected, snap=True)
 
+    def hideEvent(self, event):
+        self._spring.settle()
+        super().hideEvent(event)
+
     def paintEvent(self, event):
         button = self.selected
         if not button or button.isHidden():
@@ -162,31 +166,11 @@ class RailToggle(QPushButton):
 
 
 class PageStack(QStackedWidget):
-    """Animate just the incoming page. No snapshots, offscreen blur or blocked clicks."""
+    """Qt owns page geometry and focus. Animate only the selecting control.
 
-    def __init__(self):
-        super().__init__()
-        self._slide = QPropertyAnimation(self)
-        self._slide.setPropertyName(b"pos")
-        self._slide.setDuration(245)
-        self._slide.setEasingCurve(QEasingCurve.OutQuart)
-
-    def setCurrentIndex(self, index):
-        old = self.currentIndex()
-        if old == index:
-            return
-        self._slide.stop()
-        if self.currentWidget() is not None:
-            self.currentWidget().move(self.contentsRect().topLeft())
-        super().setCurrentIndex(index)
-        if (not self.isVisible() or self.window().property("reduceMotion")
-                or old < 0 or self.currentIndex() != index):
-            return
-        end = self.contentsRect().topLeft()
-        self._slide.setTargetObject(self.currentWidget())
-        self._slide.setStartValue(end + QPoint(16 if index > old else -16, 0))
-        self._slide.setEndValue(end)
-        self._slide.start()
+    In particular, moving a page after QStackedLayout has placed it fights
+    subsequent layout requests from scroll areas, footers and lazy children.
+    """
 
 
 class SidebarButton(QPushButton):
@@ -248,6 +232,9 @@ class SidebarButton(QPushButton):
 
     def _animate(self):
         target = 1.0 if self.isChecked() else (0.45 if self.underMouse() else 0.0)
+        if (self._animation.state() == self._animation.State.Running
+                and self._animation.endValue() == target and not self.window().property("reduceMotion")):
+            return
         self._animation.stop()
         if not self.isVisible() or self.window().property("reduceMotion") or self._mix == target:
             self._frame(target)
@@ -256,6 +243,11 @@ class SidebarButton(QPushButton):
         self._animation.setStartValue(self._mix)
         self._animation.setEndValue(target)
         self._animation.start()
+
+    def hideEvent(self, event):
+        self._animation.stop()
+        self._mix = float(self.isChecked())
+        super().hideEvent(event)
 
     def enterEvent(self, event):
         super().enterEvent(event)

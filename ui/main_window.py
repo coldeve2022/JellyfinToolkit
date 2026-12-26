@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QToolButton,
     QSizePolicy,
 )
-from PySide6.QtCore import Qt, QFileInfo, QTimer, QEasingCurve, QVariantAnimation
+from PySide6.QtCore import Qt, QEvent, QFileInfo, QTimer, QEasingCurve, QVariantAnimation, QSignalBlocker
 from ui.services import (
     events,
     TaskManager,
@@ -35,7 +35,7 @@ from ui import theme
 from ui.styles import build_stylesheet, SIDEBAR_WIDTH
 from PySide6.QtGui import QColor, QKeySequence, QPalette, QShortcut
 from ui.navigation import NavigationRail, NavigationSearch, PageStack, RailToggle, SidebarButton
-from ui.glass import ButtonFeedback, Workspace
+from ui.glass import ButtonFeedback, Workspace, settle_feedback
 from ui.routes import GROUPS, LOCAL_QUEUES, NAV_ITEMS, NAV_LABELS, PINNED, matches
 from ui.routes import SCOPE_BOUND_PAGES as _SCOPE_BOUND_PAGES
 from utils.task_progress import preferred_active, task_summary
@@ -279,6 +279,17 @@ class MainWindow(QMainWindow):
         #: 真实的功能页面（stack 里放的是套了滚动区的容器，见 register_page）
         self._pages: list = []
 
+    def event(self, event):
+        if (event.type() == QEvent.DynamicPropertyChange
+                and event.propertyName() == b"reduceMotion" and self.property("reduceMotion")
+                and hasattr(self, "_rail_width")):
+            if self._rail_width.state() == self._rail_width.State.Running:
+                self._rail_width.setCurrentTime(self._rail_width.duration())
+            settle_feedback(self)
+            for button in self._nav_buttons:
+                button.set_active(button.isChecked())
+        return super().event(event)
+
     def _toggle_rail(self, compact):
         self._rail_width.stop()
         if compact:
@@ -292,8 +303,12 @@ class MainWindow(QMainWindow):
             self.sidebar.setFixedWidth(target)
             self._settle_rail()
             return
-        self._rail_width.setStartValue(self.sidebar.width())
-        self._rail_width.setEndValue(target)
+        # Retarget from the live width. Updating a stopped animation's endpoints
+        # otherwise emits intermediate widths at its previous playback time.
+        with QSignalBlocker(self._rail_width):
+            self._rail_width.setCurrentTime(0)
+            self._rail_width.setStartValue(self.sidebar.width())
+            self._rail_width.setEndValue(target)
         self._rail_width.start()
 
     def _settle_rail(self):
@@ -437,9 +452,12 @@ class MainWindow(QMainWindow):
     def _open_match(self):
         if self.nav_search.text().strip() and self._search_hits:
             idx = self._search_hits[self._match_cursor]
+            query = self.nav_search.text().strip().casefold()
             if (NAV_LABELS[idx] == "自动化工作台" and any(
-                    word in self.nav_search.text().casefold() for word in ("入库", "新片", "ltx", "压缩", "映简"))):
-                self.open_intake()
+                    word in query for word in ("入库", "新片", "ltx", "压缩", "映简", "校验", "盘点", "批次",
+                                              "收尾", "清理", "配对"))):
+                if self.open_intake():
+                    self._pages[idx].intake.focus_mode(query)
             else:
                 self._navigate(idx)
             self._nav_buttons[idx].setFocus()
@@ -464,15 +482,21 @@ class MainWindow(QMainWindow):
         for i, btn in enumerate(self._nav_buttons):
             if btn.isChecked() or i == idx:
                 btn.set_active(i == idx)
+        # Establish the target viewport before the incoming page is shown.
+        # A later scope-bar show/hide otherwise resizes a live, scrolling page.
+        page = self._pages[idx]
+        module = type(page).__module__.rsplit(".", 1)[-1]
+        in_intake = module == "automation" and page.sections.currentIndex() == 1
+        self.scope_bar.set_context(module in _SCOPE_BOUND_PAGES and not in_intake)
+        self.scope_bar.setVisible(module in _SCOPE_BOUND_PAGES
+                                  or module in {"subtitle_gen", "lada", "censorship"})
+        self.scope_bar.layout().activate()
+        self.work_area.parentWidget().layout().activate()
         self.stack.setCurrentIndex(idx)
-        self.scope_bar.setVisible(self._current_page_module() in _SCOPE_BOUND_PAGES
-                                  or self._current_page_module() in {"subtitle_gen", "lada", "censorship"})
         if idx not in PINNED:
             self.navigation.widget().layout().activate()
             self.navigation.ensureWidgetVisible(self._nav_buttons[idx], 0, 8)
         self.nav_content.select(self._nav_buttons[idx] if idx not in PINNED else None)
-        in_intake = (self._current_page_module() == "automation" and self._pages[idx].sections.currentIndex() == 1)
-        self.scope_bar.set_context(self._current_page_module() in _SCOPE_BOUND_PAGES and not in_intake)
 
     def _config_changed(self):
         current, context = asdict(self.cfg), state_context(self.cfg)

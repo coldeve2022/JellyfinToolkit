@@ -16,13 +16,28 @@ from PySide6.QtWidgets import (
 )
 
 from automation import intake as flow
-from ui.forms import button, message
-from ui.glass import GlassTabWidget, tint
+from ui.forms import button, choice, message
+from ui.glass import GlassTabs, GlassTabWidget, tint
 from ui.services import TaskManager, after_stopped, busy, events, start_task, stop_page
 from ui.widgets import LogPanel, ScrollableListDialog
 from ui.workflow import ActionBar, ActionMenu
 from utils.task_progress import task_summary
 from workers.intake import IntakeWorker
+
+MODES = {
+    "scan": ("配对入库", "拖入新片，先看配对清单", "按编号查找旧版。核对原路径、时长和备份后，再决定是否入库。"),
+    "direct": ("单独压缩", "选择要压缩的 MP4 或 MKV", "预检压缩计划，确认后原位压缩，保留原件备份。"),
+    "filecheck": ("文件校验", "检查本地视频", "读取视频流、编码、分辨率和时长，在六个位置抽样检查文件数据。"),
+    "inventory": ("字幕盘点", "检查字幕和音轨", "核对外挂字幕的语种、时间轴和内嵌轨道。可把缺字幕的影片转给批量生成。"),
+    "resume": ("继续批次", "从上次停下的地方继续", "按步骤查找批次。打开后先核对上次的结果，再选择下一步。"),
+}
+RESUME_OPTIONS = (("", "所有记录"), ("apply", "配对与入库"), ("compress", "压缩与重连"),
+                  ("verify", "校验成片"), ("subtitles", "字幕复核"), ("finish", "批次收尾"))
+ROUTE_OPTIONS = tuple((key, data[0]) for key, data in flow.ROUTES.items())
+
+
+def _reviewable(row):
+    return row.get("stage") == "verified" and row.get("subtitle", {}).get("can_review")
 
 
 class InboxMark(QWidget):
@@ -81,11 +96,14 @@ class StageStrip(QWidget):
         self._x = value
         self.update()
 
-    def set_stage(self, phase, direct=False):
-        labels = ("选片", "压缩", "结果") if direct else ("配对", "入库", "压缩", "校验", "字幕", "收尾")
-        step = ({"paired": 0, "planned": 1, "monitor": 1}.get(phase, 2) if direct else
-                {"paired": 0, "apply": 1, "ready": 2, "planned": 2, "monitor": 2, "verify": 3,
-                 "subtitles": 4}.get(phase, 5))
+    def set_stage(self, phase, direct=False, route="full"):
+        _, compress, subtitles = flow.ROUTES[route]
+        labels = (("选片", "压缩", "结果") if direct else ("配对", "清单") if route == "pair" else
+                  ("配对", "入库") + (("压缩",) if compress else ()) + ("校验",) +
+                  (("字幕",) if subtitles else ()) + ("收尾",))
+        name = {"paired": labels[0], "apply": "入库", "ready": "压缩", "planned": "压缩",
+                "monitor": "压缩", "verify": "校验", "checked": "校验", "subtitles": "字幕"}.get(phase)
+        step = labels.index(name) if name in labels else len(labels) - 1
         if self._labels == labels and step == self._step:
             return
         self._anim.stop()
@@ -150,7 +168,10 @@ class IntakeModel(QAbstractTableModel):
         self.beginResetModel()
         self.rows = rows
         self.editable, self.cleaning = editable, cleaning
-        self.headers = (("文件", "安全检查", "处理依据") if cleaning else
+        self.check = self.owner.batch["phase"] if self.owner.batch["phase"] in flow.CHECKS else ""
+        self.headers = (("文件", "文件校验", "体积", "编码", "核对说明") if self.check == "filecheck" else
+                        ("文件", "字幕状态", "外挂 / 内嵌", "语种", "核对说明") if self.check else
+                        ("文件", "安全检查", "处理依据") if cleaning else
                         ("新片 / 编号", "建议", "原片 → 新片", "处理依据") if editable else
                         ("文件", "入库 / 校验", "压缩", "字幕", "核对说明"))
         terms = query.casefold().split()
@@ -191,7 +212,16 @@ class IntakeModel(QAbstractTableModel):
                 return tint("success" if row.get("eligible", row.get("safe")) else "warning")
         if role not in (Qt.DisplayRole, Qt.ToolTipRole, Qt.AccessibleTextRole):
             return None
-        if self.cleaning:
+        if self.check == "filecheck":
+            fields = (Path(row["src"]).name, flow.stage_label(row), size(row["src_size"]),
+                      row.get("codec") or "—", flow.describe(row))
+        elif self.check == "inventory":
+            sub = row.get("subtitle") or {}
+            tracks = f"{sub.get('track_count', 0)} / {len(sub.get('embedded_tracks', []))}"
+            fields = (Path(row["src"]).name, "文件异常" if row.get("error") else
+                      flow.SUB_LABELS.get(sub.get("state"), "需核对"), tracks,
+                      "、".join(sub.get("languages", [])) or "—", flow.describe(row))
+        elif self.cleaning:
             fields = (Path(row["path"]).name, "可隔离" if row["safe"] else "保留", row["reason"])
         elif self.editable:
             old = size(row["old_size"]) + " → " if row.get("old_size") else ""
@@ -249,6 +279,12 @@ class IntakePage(QWidget):
         root.addLayout(top)
         self.strip = StageStrip()
         root.addWidget(self.strip)
+        self.modes = GlassTabs()
+        self.modes.setAccessibleName("本次任务")
+        for name, _, tip in MODES.values():
+            self.modes.setTabToolTip(self.modes.addTab(name), tip)
+        self.modes.currentChanged.connect(self.sync)
+        root.addWidget(self.modes)
         self.body = QStackedWidget()
         root.addWidget(self.body, 1)
         landing = QFrame()
@@ -259,13 +295,38 @@ class IntakePage(QWidget):
         layout.addStretch(2)
         self.inbox_mark = InboxMark()
         layout.addWidget(self.inbox_mark, 0, Qt.AlignCenter)
-        title = QLabel("拖入下载好的视频或文件夹")
+        title = self.prompt = QLabel()
         title.setProperty("cssClass", "page-title")
         title.setAlignment(Qt.AlignCenter)
         layout.addWidget(title)
         self.explanation = message()
         self.explanation.setAlignment(Qt.AlignCenter)
         layout.addWidget(self.explanation)
+        self.route = choice(ROUTE_OPTIONS, "full")
+        self.route.setAccessibleName("配对后的步骤")
+        self.route.setMinimumWidth(260)
+        self.route.currentIndexChanged.connect(self.sync)
+        self.mode_tip = message()
+        self.mode_tip.setAlignment(Qt.AlignCenter)
+        self.resume_stage = choice(RESUME_OPTIONS, "")
+        self.resume_stage.setAccessibleName("按可继续步骤筛选")
+        self.resume_stage.currentIndexChanged.connect(self._resume_list)
+        self.resume_batch = QComboBox()
+        self.resume_batch.setAccessibleName("选择要继续的批次")
+        self.resume_batch.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.resume_batch.setFixedWidth(300)
+        self.resume_button = button("打开批次", lambda: self.open_batch(self.resume_batch.currentData()))
+        options = QWidget()
+        options.setFixedHeight(max(36, self.route.sizeHint().height(), self.resume_stage.sizeHint().height()))
+        group = QHBoxLayout(options)
+        group.setContentsMargins(0, 0, 0, 0)
+        group.addStretch()
+        group.addWidget(self.route)
+        group.addWidget(self.mode_tip)
+        group.addWidget(self.resume_stage)
+        group.addWidget(self.resume_batch)
+        group.addStretch()
+        layout.addWidget(options)
         pick = QHBoxLayout()
         pick.addStretch()
         self.folder_button = button("选择文件夹…", lambda: self._pick(True))
@@ -273,12 +334,9 @@ class IntakePage(QWidget):
         self.files_button = button("选择视频…", lambda: self._pick(False))
         pick.addWidget(self.folder_button)
         pick.addWidget(self.files_button)
+        pick.addWidget(self.resume_button)
         pick.addStretch()
         layout.addLayout(pick)
-        from ui.forms import check
-        self.direct = check("只压缩这些文件，保留原件备份")
-        self.direct.toggled.connect(self.sync)
-        layout.addWidget(self.direct, 0, Qt.AlignCenter)
         layout.addStretch(2)
         self.body.addWidget(landing)
         panel = QWidget()
@@ -288,6 +346,10 @@ class IntakePage(QWidget):
         tools = QHBoxLayout()
         self.count = message()
         tools.addWidget(self.count, 1)
+        self.review_route = choice(ROUTE_OPTIONS, "full")
+        self.review_route.setAccessibleName("调整配对后的步骤")
+        self.review_route.activated.connect(self._change_route)
+        tools.addWidget(self.review_route)
         self.select_all = button("勾选本页", self._select)
         tools.addWidget(self.select_all)
         self.backend = QComboBox()
@@ -385,7 +447,8 @@ class IntakePage(QWidget):
 
     def dragEnterEvent(self, event):
         urls = event.mimeData().urls()
-        if (not self.running and urls and all(u.isLocalFile() for u in urls)
+        if (not self.running and (self.batch or self.mode != "resume")
+                and urls and all(u.isLocalFile() for u in urls)
                 and event.possibleActions() & Qt.CopyAction):
             event.setDropAction(Qt.CopyAction)
             event.accept()
@@ -408,11 +471,61 @@ class IntakePage(QWidget):
         if paths:
             self.receive(paths)
 
-    def receive(self, paths):
+    @property
+    def mode(self):
+        return tuple(MODES)[self.modes.currentIndex()]
+
+    def focus_mode(self, query):
+        """Search selects a workspace only. Never start processing from navigation."""
+        if self.running:
+            return
+        for term, mode in (("校验", "filecheck"), ("盘点", "inventory"), ("压缩", "direct"),
+                           ("批次", "resume"), ("收尾", "resume"), ("清理", "resume")):
+            if term in query:
+                if self.batch:
+                    self.reset()
+                self.modes.setCurrentIndex(tuple(MODES).index(mode))
+                if mode == "resume":
+                    self.resume_stage.setCurrentIndex(0 if query == "继续批次" else
+                                                      self.resume_stage.findData("finish"))
+                return
+        if not self.batch:
+            self.modes.setCurrentIndex(0)
+
+    def receive(self, paths, *, from_library=False):
         if self.running or not paths:
             return False
-        mode = "direct" if self.direct.isChecked() else "scan"
-        return self._launch(mode, inputs=list(dict.fromkeys(map(str, paths))))
+        mode, route = self.mode, self.route.currentData()
+        if from_library:
+            mode, route = "scan", "full"
+        elif self.batch:
+            phase = self.batch["phase"]
+            mode = phase if phase in flow.CHECKS else "direct" if self.batch["direct"] else "scan"
+            route = self.batch.get("route", "full")
+        if mode not in flow.STARTS:
+            return False
+        return self._launch(mode, inputs=list(dict.fromkeys(map(str, paths))), route=route)
+
+    def _change_route(self, index):
+        b = self.batch
+        if b and not self.running and b["phase"] == "paired" and not b["direct"]:
+            route = self.review_route.itemData(index)
+            if route != b.get("route", "full"):
+                self._launch("route", route=route)
+
+    def _resume_list(self):
+        self.resume_batch.clear()
+        try:
+            for key, date, phase, title in flow.Store().recent(self.resume_stage.currentData()):
+                text = f"{date[5:16].replace('T', ' ')} · {flow.PHASES[phase]} · {title}"
+                self.resume_batch.addItem(text, key)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.tell(f"读取批次失败 · {exc}")
+        found = self.resume_batch.count() > 0
+        self.resume_button.setEnabled(found)
+        if not found:
+            self.resume_batch.addItem("暂无符合该步骤的批次")
+        self.resume_batch.setEnabled(found)
 
     def _history(self, index):
         key = self.history.itemData(index)
@@ -447,7 +560,8 @@ class IntakePage(QWidget):
         self.batch = None
         self.search.clear()
         self.log.clear()
-        self.direct.setChecked(False)
+        self.modes.setCurrentIndex(0)
+        self.route.setCurrentIndex(0)
         self.body.setCurrentIndex(0)
         self.sync()
 
@@ -486,7 +600,8 @@ class IntakePage(QWidget):
         header = self.table.horizontalHeader()
         header.setStretchLastSection(True)
         header.setMinimumSectionSize(54)
-        widths = (210, 98) if cleaning else (164, 110, 140) if paired else (170, 103, 105, 106)
+        widths = ((210, 98) if cleaning else (164, 110, 140) if paired else
+                  (196, 112, 94, 86) if b["phase"] in flow.CHECKS else (170, 103, 105, 106))
         for i, width in enumerate(widths):
             self.table.setColumnWidth(i, width)
         if self.model.visible:
@@ -499,13 +614,15 @@ class IntakePage(QWidget):
                                             and self.model.editable and not self.running))
         sub = row.get("subtitle") or {}
         self.approve.setVisible(bool(self.batch and self.batch["phase"] == "subtitles"
-                                     and sub.get("can_review") and not self.running))
+                                     and _reviewable(row) and not self.running))
         if not row:
             self.detail.setPlainText("没有符合筛选条件的文件。")
         elif self.model.cleaning:
             self.detail.setPlainText(f"{row['path']}    {size(row.get('size'))}\n{row['reason']}")
         else:
             fields = [flow.describe(row)]
+            for track in sub.get("tracks", ()):
+                fields.append(f"{track.get('language', 'und')} · {track.get('cue_count', 0)} 条 · {track['path']}")
             if sub.get("path"):
                 fields.append(f"字幕  {sub['path']}")
             if sub.get("preview"):
@@ -533,8 +650,16 @@ class IntakePage(QWidget):
             return
         b = self.batch
         phase = b["phase"] if b else ""
-        direct = b["direct"] if b else self.direct.isChecked()
-        self.strip.set_stage(phase or "paired", direct)
+        direct = b["direct"] if b else self.mode == "direct"
+        route = b.get("route", "full") if b else self.route.currentData()
+        self.modes.setVisible(not b)
+        self.strip.setVisible(bool(b) and phase not in flow.CHECKS)
+        if b and phase not in flow.CHECKS:
+            self.strip.set_stage("apply" if self.running and self.worker.action == "apply" else phase,
+                                 direct, route)
+        self.review_route.setVisible(phase == "paired" and not direct)
+        if b:
+            self.review_route.setCurrentIndex(self.review_route.findData(route))
         self.new.setVisible(bool(b) and not self.running)
         self.open_dir.setEnabled(bool(b))
         self.export.setEnabled(bool(b))
@@ -542,25 +667,51 @@ class IntakePage(QWidget):
                                   not b.get("inflight")
                                   and any(r.get("library_undo") or r.get("compression", {}).get("operation_id")
                                           for r in b["rows"])))
-        self.heading.setText(("单独压缩" if direct else "新片入库") +
-                             ("  ·  " + flow.PHASES[phase] if b else "  ·  选择来源"))
+        if not b:
+            self.heading.setText("选择本次任务")
+        elif phase in flow.CHECKS:
+            self.heading.setText(flow.PHASES[phase] + "  ·  检查结果")
+        else:
+            self.heading.setText(("单独压缩" if direct else "新片入库") + "  ·  " + flow.PHASES[phase])
         self.footer.setVisible(bool(b) or self.running)
         self.primary.setVisible(not self.running)
         self.alt.hide()
         self.keep.hide()
         if self.running:
-            if self.worker.action == "apply":
-                self.strip.set_stage("apply")
             return
         self.progress.hide()
         if not b:
-            self.explanation.setText(
-                "只处理选中的 MP4 和 MKV，不改媒体库或标签。先看压缩计划，确认后才执行。" if direct else
-                "先检查同编号旧版和已入库的新片。核对后再替换或打标，原片会保留备份。")
-            self.tell("本地压缩使用 FFmpeg，无需映简。" if direct else
-                      "首次使用请在「连接」指定本地 Jellyfin 数据库，再选择媒体库范围。"
-                      if not self.cfg.jellyfin_db_path or self.cfg.library_source == "api" else
-                      "选择输入只会读取文件和库记录。上次未完成的工作可从「继续之前的批次」打开。")
+            mode = self.mode
+            _, title, explanation = MODES[mode]
+            resume = mode == "resume"
+            self.prompt.setText(title)
+            self.explanation.setText(explanation)
+            self.route.setVisible(mode == "scan")
+            tips = {
+                "direct": "本地 FFmpeg  ·  映简",
+                "filecheck": "视频流  /  时长  /  六点抽样",
+                "inventory": "SRT  ·  ASS  ·  SSA  ·  VTT",
+            }
+            self.mode_tip.setText(tips.get(mode, ""))
+            self.mode_tip.setVisible(mode in tips)
+            self.files_button.setVisible(not resume)
+            self.folder_button.setVisible(not resume)
+            for widget in (self.resume_stage, self.resume_batch, self.resume_button):
+                widget.setVisible(resume)
+            self.history.setVisible(self.history.count() > 1 and not resume)
+            if resume:
+                self._resume_list()
+            if mode == "scan" and (not self.cfg.jellyfin_db_path or self.cfg.library_source == "api"):
+                self.tell("在「设置 → 连接」指定本地 Jellyfin 数据库和范围。单独压缩、文件校验和字幕盘点可直接选片。")
+            else:
+                self.tell({
+                    "scan": "扫描只读取文件和库记录。入库前可在清单上调整步骤。" if route != "pair" else
+                            "只列出配对结果，可导出脱敏报告。原件和媒体库保持原样。",
+                    "direct": "预检后可以查看预计处理范围。实际节省不足 10% 时保留原件。",
+                    "filecheck": "使用 ffprobe 检查本地文件。核对库内条目、标签和播放记录，请从「继续批次」打开入库记录。",
+                    "inventory": "盘点只读。转交前再次检查视频和字幕，生成任务由你在下一页启动。",
+                    "resume": "清理只处理已核验批次中的副本。隔离前会再次核对文件、库记录与字幕。",
+                }[mode])
             if flow.monitor_owner():
                 self.tell("映简仍有任务未核对。请从上方批次列表打开「重连映简」，确认状态。")
             return
@@ -572,7 +723,7 @@ class IntakePage(QWidget):
         self.select_all.setText("取消可见勾选" if shown and all(r["selected"] for r in shown) else "勾选可见项")
         self.backend.setVisible(phase == "ready" or phase == "paired" and direct)
         yj = self.backend.currentData() == "yingjian"
-        self.keep.setVisible(phase in ("subtitles", "verify", "attention", "cleanup"))
+        self.keep.setVisible(phase in ("subtitles", "verify", "checked", "attention", "cleanup") and not b.get("inflight"))
         self.count.setText(f"共 {len(rows)} 项 · 已勾选 {len(chosen)} 项" if phase == "paired"
                            else "　".join(f"{k} {v}" for k, v in flow.summary(b).items() if v))
         self.next_action, self.alternative = "", ""
@@ -585,7 +736,23 @@ class IntakePage(QWidget):
             self.alternative = action
             self.alt.show()
 
-        if phase == "paired":
+        if phase in flow.CHECKS:
+            if phase == "inventory":
+                count = len(self._to_generate())
+                if count:
+                    main(f"转交 {count} 个缺失项", "send_missing")
+                else:
+                    main("导出报告…", "export")
+                hint = "仅转交当前筛选内已确认缺字幕的文件，核对生成清单后再开始。"
+            else:
+                count = len(self._checked_paths())
+                if count:
+                    main(f"盘点 {count} 项字幕", "scan_subs")
+                else:
+                    main("导出报告…", "export")
+                hint = "当前为本地文件检查。可继续盘点筛选范围内通过校验的视频。"
+            alt("重新检查", "rescan")
+        elif phase == "paired":
             if direct:
                 main("准备映简计划…" if yj else "预检压缩", "prepare")
                 hint = "仅压缩已勾选文件，不改播放记录，不自动清理备份。"
@@ -604,6 +771,11 @@ class IntakePage(QWidget):
                 main("选择库范围…", "scope")
                 self.primary.setEnabled(True)
                 hint = "选择旧片所在的媒体库范围后，再重新核对清单。"
+            elif route == "pair" and not direct:
+                main("导出配对报告…", "export")
+                self.primary.setEnabled(True)
+                alt("重新扫描", "rescan")
+                hint = "只做配对。可调整上方步骤，核对勾选项后再决定是否入库。"
             elif not eligible:
                 alt("重新扫描", "rescan")
                 if any(r["kind"] == "blocked" for r in rows) and not direct:
@@ -627,16 +799,23 @@ class IntakePage(QWidget):
         elif phase == "monitor":
             main("重连映简", "reconnect")
             hint = "映简可能还在运行。重连原有任务，不会重复启动。"
-        elif phase == "verify":
-            main("重新校验" if any(r.get("verification") for r in rows) else "校验并查字幕", "verify")
-            hint = "请等待 Jellyfin 重扫成片，再核对文件、条目 ID、播放记录和字幕。未通过项保留备份。"
+        elif phase == "checked" and not any(r.get("error") for r in rows):
+            self.keep.hide()
+            main("保留备份并结束", "finish")
+            alt("重新校验", "verify")
+            hint = "已完成所选步骤。核对结果后结束本批，字幕与备份保留原样。"
+        elif phase in ("verify", "checked"):
+            label = "校验并查字幕" if flow.ROUTES[route][2] else "校验成片"
+            main("重新校验" if any(r.get("verification") for r in rows) else label, "verify")
+            hint = ("部分项目需要核对，请查看异常行，处理后再校验。" if phase == "checked" else
+                    "请等待 Jellyfin 重扫成片，再核对文件、条目 ID、播放记录和标签。未通过项保留备份。")
         elif phase == "subtitles":
             n = len(self._missing())
-            reviews = [r for r in rows if r.get("subtitle", {}).get("can_review")]
+            reviews = [r for r in rows if _reviewable(r)]
             if n:
                 main(f"生成 {n} 份待审字幕…", "generate")
             elif reviews:
-                if self._current().get("subtitle", {}).get("can_review"):
+                if _reviewable(self._current()):
                     self.approve.hide()
                     main("审阅字幕…", "approve")
                 else:
@@ -674,6 +853,15 @@ class IntakePage(QWidget):
             hint = "上次操作中断，未自动重试。请核对批次目录和备份。"
         self.tell(hint)
 
+    def _checked_paths(self):
+        return [self.model.rows[i]["src"] for i in self.model.visible
+                if self.model.rows[i].get("stage") == "checked"]
+
+    def _to_generate(self):
+        return [self.model.rows[i] for i in self.model.visible
+                if self.model.rows[i].get("stage") == "checked"
+                and self.model.rows[i].get("subtitle", {}).get("state") == "missing"]
+
     def _missing(self):
         return [r for r in self.batch["rows"] if r["stage"] == "verified" and
                 r.get("subtitle", {}).get("state") in ("missing", "failed")
@@ -701,7 +889,16 @@ class IntakePage(QWidget):
         if action == "scope":
             return self.window().scope_bar.open_selector()
         if action == "rescan":
-            return self._launch("direct" if b["direct"] else "scan", inputs=b["inputs"])
+            mode = b["phase"] if b["phase"] in flow.CHECKS else "direct" if b["direct"] else "scan"
+            return self._launch(mode, inputs=b["inputs"], route=b.get("route", "full"))
+        if action == "scan_subs":
+            paths = self._checked_paths()
+            return bool(paths) and self._launch("inventory", inputs=paths)
+        if action == "send_missing":
+            targets = self._to_generate()
+            if targets:
+                self._launch("handoff", ids=[r["id"] for r in targets])
+            return
         if action == "logs":
             self.tabs.setCurrentIndex(1)
             return
@@ -712,7 +909,7 @@ class IntakePage(QWidget):
         if action == "locate":
             self.search.clear()
             self.tabs.setCurrentIndex(0)
-            index = next(i for i, r in enumerate(rows) if r.get("subtitle", {}).get("can_review"))
+            index = next(i for i, r in enumerate(rows) if _reviewable(r))
             self.table.selectRow(index)
             return
         chosen = [r for r in rows if r.get("selected") and r["eligible"]]
@@ -788,7 +985,7 @@ class IntakePage(QWidget):
     def _launch(self, action, *, key=None, **args):
         if self.running or busy(self):
             return False
-        if action in ("scan", "direct"):
+        if action in flow.STARTS:
             key = uuid.uuid4().hex
         elif action != "load":
             key = self.batch["id"]
@@ -804,7 +1001,7 @@ class IntakePage(QWidget):
             self.sync()
             self.tell("当前有写入任务或待重连的映简批次，操作未开始。")
             return False
-        if action in ("scan", "direct", "load"):
+        if action in flow.STARTS or action == "load":
             self.log.clear()
         self.footer.show()
         self.stop.setEnabled(True)
@@ -855,7 +1052,7 @@ class IntakePage(QWidget):
             self.cancel_remote.setEnabled(False)
             self.progress.setRange(0, 100)
             self.progress.setValue(0)
-            if outcome.get("batch"):
+            if outcome.get("batch") and self.worker.action != "handoff":
                 self.batch = outcome["batch"]
                 with QSignalBlocker(self.search):
                     self.search.clear()
@@ -866,6 +1063,9 @@ class IntakePage(QWidget):
             self.sync()
             if outcome.get("error"):
                 self.tell(outcome["error"])
+            if outcome.get("handoff") and not outcome.get("error") and not outcome.get("cancelled"):
+                if not self.window().open_queue("批量生成字幕", outcome["handoff"]):
+                    self.tell("批量字幕页正在处理任务，请稍后再转交。")
             if outcome.get("changed"):
                 if self.worker.action == "approve":
                     events.subtitles_changed.emit([])

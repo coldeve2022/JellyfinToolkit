@@ -192,7 +192,9 @@ def test_delete_visible_plan_and_tab_scoping(open_page, qtbot, tmp_path, monkeyp
     monkeypatch.setattr(
         QFileDialog, "getOpenFileNames", lambda *a: ([str(tmp_path / "Beta.mp4")], "")
     )
-    click(next(b for b in page.findChildren(QPushButton) if b.text() == "添加文件"))
+    manual_actions = page._action_stack.currentWidget()
+    assert manual_actions.primary.text() == "添加文件"
+    click(manual_actions.primary)
     assert "手动添加 1 项" in page.summary.text() and "约 ）" not in page.summary.text()
     choose(page.selection_menu, page.btn_sel_all)
     assert page.manual_list.selectedItems()

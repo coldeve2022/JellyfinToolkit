@@ -127,7 +127,7 @@ class InsightPage(QWidget):
         donut_t = QLabel("分类桶占比")
         donut_t.setProperty("cssClass", "text-muted")
         donut_box.addWidget(donut_t)
-        self.donut = DonutChart(center_text="待预测池\n0")
+        self.donut = DonutChart()
         self.donut.setMinimumHeight(156)
         donut_box.addWidget(self.donut, 1)
         cg.addLayout(donut_box, 1)
@@ -377,10 +377,10 @@ class InsightPage(QWidget):
             ("无码", s["by_bucket"].get("uncensored", 0), "success"),
             ("里番", s["by_bucket"].get("hentai", 0), "warning"),
             ("预告", s["by_bucket"].get("trailer", 0), "danger"),
-            ("其它", s["by_bucket"].get("other", 0), "accent_hover"),
+            ("其它", s["by_bucket"].get("other", 0), "iris"),
         ]
         self.donut.set_data(bucket_seg)
-        self.donut.set_center(f"待预测池\n{s['unwatched']}")
+        self.donut.set_center(f"分类合计\n{sum(value for _, value, _ in bucket_seg)}")
         yr = [(str(y), n, "accent") for y, n in s["years"] if y > 0]
         self.year_bar.set_data(yr)
 

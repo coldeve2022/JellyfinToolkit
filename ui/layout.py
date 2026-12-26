@@ -5,7 +5,7 @@ from PySide6.QtWidgets import QLabel
 
 def dock_actions(page, target_layout):
     """Pin the declared action bar as a unit; never infer roles from button text."""
-    footer = getattr(page, "_action_footer", None)
+    footer = getattr(page, "_action_stack", None) or getattr(page, "_action_footer", None)
     if footer is not None:
         target_layout.addWidget(footer)
 

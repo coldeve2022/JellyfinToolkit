@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 from collections import deque
 
 from PySide6.QtCore import Qt, Signal, QUrl, QMimeData, QRectF, QTimer
-from PySide6.QtGui import QColor, QDrag, QPainter, QPixmap, QTextCharFormat, QTextCursor
+from PySide6.QtGui import QColor, QDrag, QPainter, QPixmap, QRegion, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
@@ -673,6 +674,7 @@ class DonutChart(QWidget):
         self._segments: list[tuple[str, float, str]] = []  # (label, value, color_key)
         self._center_text = center_text
         self.setMinimumHeight(140)
+        self.setAccessibleName("分类占比")
 
     def set_center(self, text: str) -> None:
         self._center_text = text
@@ -681,6 +683,13 @@ class DonutChart(QWidget):
     def set_data(self, segments: list[tuple[str, float, str]]) -> None:
         """segments: [(label, value, color_key)]，color_key 如 'accent'/'success'..."""
         self._segments = segments
+        total = sum(value for _, value, _ in segments)
+        details = "\n".join(
+            f"{label}　{value:g}　{value / total:.1%}" for label, value, _ in segments
+            if value > 0 and total > 0
+        )
+        self.setToolTip(details)
+        self.setAccessibleDescription(details or "暂无数据")
         self.update()
 
     def paintEvent(self, event) -> None:
@@ -701,13 +710,35 @@ class DonutChart(QWidget):
 
         if total > 0:
             start = 90 * 16  # 从顶部开始，PySide 角度单位 1/16 度
-            for label, value, ck in self._segments:
+            cumulative = 0
+            labels = []
+            for _, value, ck in self._segments:
                 if value <= 0:
                     continue
-                span = int(-(value / total) * 360 * 16)
+                cumulative += value
+                end = 90 * 16 - round(cumulative / total * 360 * 16)
+                span = end - start
                 p.setBrush(QColor(theme.color(ck)))
                 p.drawPie(rect, start, span)
-                start += span
+                labels.append((math.radians((start + end) / 32), value / total))
+                start = end
+            # A small sector must never spill its label into a neighbour.
+            font = self.font()
+            font.setPointSize(9)
+            font.setBold(True)
+            p.setFont(font)
+            p.setPen(QColor(theme.color("selection_text")))
+            radius = (side - ring_w) / 2
+            metrics = p.fontMetrics()
+            for angle, fraction in labels:
+                text = f"{fraction:.0%}"
+                width, height = metrics.horizontalAdvance(text) + 3, metrics.height() + 2
+                room = 2 * radius * math.sin(math.pi * min(fraction, .5))
+                if math.hypot(width, height) <= min(ring_w, room):
+                    x = w / 2 + radius * math.cos(angle)
+                    y = h / 2 - radius * math.sin(angle)
+                    p.drawText(QRectF(x - width / 2, y - height / 2, width, height), Qt.AlignCenter, text)
+            p.setPen(Qt.NoPen)
         # 挖空中心
         inner = side - 2 * ring_w
         if inner > 0:
@@ -716,13 +747,13 @@ class DonutChart(QWidget):
             p.drawEllipse(inner_rect)
 
         # 中心文字
-        if self._center_text:
+        if self._center_text or not total:
             p.setPen(QColor(theme.color("text_primary")))
             f = self.font()
             f.setPointSize(10)
             f.setBold(True)
             p.setFont(f)
-            p.drawText(rect, Qt.AlignCenter, self._center_text)
+            p.drawText(rect, Qt.AlignCenter, self._center_text if total else "暂无数据")
         p.end()
 
 
@@ -737,9 +768,13 @@ class VBarChart(QWidget):
         self._bars: list[tuple[str, float, str]] = []
         self._max_bars = max_bars
         self.setMinimumHeight(120)
+        self.setAccessibleName("发行年份分布")
 
     def set_data(self, bars: list[tuple[str, float, str]]) -> None:
         self._bars = bars[-self._max_bars :]
+        details = "\n".join(f"{label}　{value:g}" for label, value, _ in self._bars)
+        self.setToolTip(details)
+        self.setAccessibleDescription(details or "暂无数据")
         self.update()
 
     def paintEvent(self, event) -> None:
@@ -753,20 +788,40 @@ class VBarChart(QWidget):
         w, h = self.width(), self.height()
         n = len(self._bars)
         maxv = max((v for _, v, _ in self._bars), default=1) or 1
-        pad_l, pad_b, pad_t, pad_r = 8, 32, 8, 8
+        f = self.font()
+        f.setPointSize(9)
+        p.setFont(f)
+        metrics = p.fontMetrics()
+        text_h = metrics.height() + 2
+        pad_l, pad_b, pad_t, pad_r = 8, text_h + 10, text_h + 6, 8
         plot_w = w - pad_l - pad_r
         plot_h = h - pad_b - pad_t
+        if min(plot_w, plot_h) <= 0:
+            p.end()
+            return
         slot = plot_w / n
         bar_w = min(slot * 0.6, 34)
-        p.setPen(QColor(theme.color("text_muted")))
-        # 网格线（3 条）
-        f = self.font()
-        f.setPointSize(8)
-        p.setFont(f)
+        widest = max(metrics.horizontalAdvance(str(label)) for label, _, _ in self._bars)
+        label_stride = max(1, math.ceil((widest + 2) / slot))
+        # Reserve the actual text bounds so gridlines never cross digits.
+        values = []
+        grid = QRegion(self.rect())
+        for i, (_, value, _) in enumerate(self._bars):
+            center = pad_l + slot * (i + .5)
+            y = pad_t + plot_h * (1 - value / maxv)
+            text = str(int(value))
+            width = metrics.horizontalAdvance(text) + 2
+            if width <= slot or value == maxv:
+                box = QRectF(center - width / 2, y - text_h - 3, width, text_h)
+                grid = grid.subtracted(QRegion(box.toAlignedRect()))
+                values.append((box, text))
+        p.save()
+        p.setClipRegion(grid)
         for g in range(4):
             gy = pad_t + plot_h * g / 3
             p.setPen(QColor(theme.color("border")))
             p.drawLine(pad_l, int(gy), pad_l + plot_w, int(gy))
+        p.restore()
         for i, (label, value, ck) in enumerate(self._bars):
             x = pad_l + slot * i + (slot - bar_w) / 2
             bh = (value / maxv) * plot_h
@@ -774,17 +829,19 @@ class VBarChart(QWidget):
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(theme.color(ck)))
             p.drawRoundedRect(QRectF(x, y, bar_w, bh), 2, 2)
-            # 数值
-            p.setPen(QColor(theme.color("text_secondary")))
-            p.setFont(f)
-            p.drawText(QRectF(x, max(0, y - 16), bar_w, 14), Qt.AlignCenter, f"{int(value)}")
+            center = x + bar_w / 2
             # 标签
+            if (n - i - 1) % label_stride:
+                continue
             p.setPen(QColor(theme.color("text_muted")))
             p.drawText(
-                QRectF(x - slot / 2 + pad_l / 2, pad_t + plot_h + 4, slot, 16),
+                QRectF(center - widest / 2 - 1, pad_t + plot_h + 4, widest + 2, text_h),
                 Qt.AlignCenter,
                 str(label),
             )
+        p.setPen(QColor(theme.color("text_secondary")))
+        for box, text in values:
+            p.drawText(box, Qt.AlignCenter, text)
         p.end()
 
 

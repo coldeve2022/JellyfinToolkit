@@ -16,13 +16,18 @@ class Disclosure(QWidget):
         self._title = title
         panel = QVBoxLayout(self)
         panel.setContentsMargins(0, 0, 0, 0)
-        panel.setSpacing(4)
+        panel.setSpacing(0)
         panel.addWidget(self.toggle)
-        panel.addWidget(body)
+        # Only resize the viewport. Laying out the form at every intermediate
+        # height collapses editors and moves their labels across one another.
+        self._clip = QWidget()
+        content = QVBoxLayout(self._clip)
+        content.setContentsMargins(0, 4, 0, 0)
+        content.addWidget(body)
+        panel.addWidget(self._clip)
         self._reveal = QVariantAnimation(self)
-        self._reveal.setEasingCurve(QEasingCurve.OutCubic)
-        self._reveal.setDuration(235)
-        self._reveal.valueChanged.connect(body.setMaximumHeight)
+        self._reveal.setEasingCurve(QEasingCurve.InOutCubic)
+        self._reveal.valueChanged.connect(self._clip.setMaximumHeight)
         self._reveal.finished.connect(self._settle)
         self.toggle.toggled.connect(self._change)
         self._settle()
@@ -30,23 +35,47 @@ class Disclosure(QWidget):
     def _label(self):
         self.toggle.setText(("－  " if self.toggle.isChecked() else "＋  ") + self._title)
 
+    def expanded_height(self):
+        """Target height for scrolling, even when the body is still clipped."""
+        if self._reveal.state() == QVariantAnimation.Running:
+            return self.toggle.sizeHint().height() + self._reveal.endValue()
+        return self.sizeHint().height()
+
     def _change(self, expanded):
         self._reveal.stop()
         self._label()
         if not self.isVisible() or self.window().property("reduceMotion"):
             self._settle()
             return
-        start = 0 if self.body.isHidden() else self.body.height()
-        self.body.setMaximumHeight(start)
+        start = 0 if self._clip.isHidden() else self._clip.height()
+        self._clip.setMaximumHeight(start)
         self.body.show()
-        target = self.body.sizeHint().height()
-        if self.body.hasHeightForWidth():
-            target = max(target, self.body.heightForWidth(self.width()))
+        self._clip.show()
+        height = self.body.heightForWidth(self.width()) if self.body.hasHeightForWidth() else -1
+        if height < 0:
+            height = self.body.sizeHint().height()
+        height = max(self.body.minimumHeight(), min(height, self.body.maximumHeight()))
+        self._clip.layout().setEnabled(False)
+        self.body.setGeometry(0, 4, self.width(), height)
+        target = height + 4 if expanded else 0
+        if start == target:
+            self._settle()
+            return
+        self._reveal.setDuration(max(90, min(220, 220 * abs(target - start) // (height + 4))))
         self._reveal.setStartValue(start)
-        self._reveal.setEndValue(max(0, target) if expanded else 0)
+        self._reveal.setEndValue(target)
         self._reveal.start()
 
+    def hideEvent(self, event):
+        if self._reveal.state() == QVariantAnimation.Running:
+            self._settle()
+        super().hideEvent(event)
+
     def _settle(self):
+        self._reveal.stop()
         self._label()
+        self._clip.setVisible(self.toggle.isChecked())
         self.body.setVisible(self.toggle.isChecked())
-        self.body.setMaximumHeight(16777215)
+        self._clip.layout().setEnabled(True)
+        self._clip.setMaximumHeight(16777215)
+        self._clip.layout().activate()

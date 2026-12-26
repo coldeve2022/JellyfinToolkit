@@ -7,7 +7,7 @@ import sys
 import json
 from ui.services import CallWorker
 
-from PySide6.QtCore import Signal, QTimer
+from PySide6.QtCore import QEasingCurve, QPoint, Qt, Signal, QTimer, QVariantAnimation
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -68,6 +68,10 @@ class SettingsPage(QWidget):
         super().showEvent(event)
         self._sync_external_fields()
 
+    def hideEvent(self, event):
+        self._cancel_location()
+        super().hideEvent(event)
+
     def _setup_ui(self):
         self.btn_reset = button("恢复全部默认值…", self._confirm_reset)
         self.btn_reset.setToolTip("影响所有分类和连接信息。需确认并保存后生效。")
@@ -114,7 +118,23 @@ class SettingsPage(QWidget):
         scroll = self._settings_scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.NoFrame)
+        # Keep fields aligned across short and long categories.
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+        bar = scroll.verticalScrollBar()
+        bar.setStyleSheet("QScrollBar::handle:vertical:disabled { background: transparent; }")
         scroll.setWidget(content)
+        self._location_timer = QTimer(self, singleShot=True)
+        self._location_timer.timeout.connect(self._start_location)
+        self._location = QVariantAnimation(self)
+        self._location.setEasingCurve(QEasingCurve.InOutCubic)
+        self._location.setDuration(230)
+        self._location.setStartValue(0.)
+        self._location.setEndValue(1.)
+        self._location.valueChanged.connect(self._position_bar)
+        self._moving_bar = False
+        bar.valueChanged.connect(self._cancel_location)
+        bar.sliderPressed.connect(self._cancel_location)
+        self._shown_groups = None
         self.notice = message()
         self.notice.setAccessibleName("设置操作结果")
         self.notice.setObjectName("settings-feedback")
@@ -406,7 +426,42 @@ class SettingsPage(QWidget):
     def open_compression(self):
         self.open_section("媒体工具")
         self.yj_section.toggle.setChecked(True)
-        QTimer.singleShot(250, self, lambda: self._settings_scroll.ensureWidgetVisible(self.yj_section))
+        self._locate(self.yj_section)
+
+    def _locate(self, widget):
+        self._cancel_location()
+        self._location_target = widget
+        self._location_timer.start(0)  # first layout pass after switching categories
+
+    def _cancel_location(self):
+        if not self._moving_bar:
+            self._location_timer.stop()
+            self._location.stop()
+
+    def _position_bar(self, fraction):
+        self._moving_bar = True
+        try:
+            value = self._scroll_start + (self._scroll_end - self._scroll_start) * fraction
+            self._settings_scroll.verticalScrollBar().setValue(round(value))
+        finally:
+            self._moving_bar = False
+
+    def _start_location(self):
+        target = self._location_target
+        if not target.isVisible():
+            return
+        scroll = self._settings_scroll
+        bar = scroll.verticalScrollBar()
+        top = target.mapTo(scroll.widget(), QPoint()).y()
+        height = target.expanded_height() if isinstance(target, Disclosure) else target.height()
+        if bar.value() <= top and top + height <= bar.value() + scroll.viewport().height():
+            return
+        self._scroll_start = bar.value()
+        self._scroll_end = max(0, top - 12)
+        if self.window().property("reduceMotion"):
+            self._position_bar(1.)
+            return
+        self._location.start()
 
     def _merge(self):
         cfg = self.cfg
@@ -454,24 +509,28 @@ class SettingsPage(QWidget):
         self._filter_sections("")
 
     def _filter_sections(self, query):
+        self._cancel_location()
         selected = self.sections.tabText(self.sections.currentIndex())
         words = query.casefold().split()
         self.sections.setHidden(bool(words))
         self.btn_scope.setVisible(not words and selected == "连接")
-        found = 0
+        shown = []
         for name, groups in self._sections.items():
             for group in groups:
                 visible = (all(word in self._search_terms[group] for word in words)
                            if words else selected in {"全部", name})
                 group.setVisible(visible)
-                found += int(visible)
-        self.no_results.setVisible(not found)
-        self._settings_scroll.verticalScrollBar().setValue(0)
-        self._settings_scroll.horizontalScrollBar().setValue(0)
+                if visible:
+                    shown.append(group)
+        self.no_results.setVisible(not shown)
+        if shown != self._shown_groups:
+            self._shown_groups = shown
+            self._settings_scroll.verticalScrollBar().setValue(0)
+            self._settings_scroll.horizontalScrollBar().setValue(0)
 
     def open_section(self, name):
         self.search.clear()
-        self.sections.setCurrentIndex(list(self._sections).index(name))
+        self.sections.setCurrentIndex([*self._sections, "全部"].index(name))
 
     def _draft_changed(self):
         self._draft_timer.start()
@@ -521,7 +580,7 @@ class SettingsPage(QWidget):
             self.open_section("版本检索")
             target = self.release_settings.enabled
         target.setFocus()
-        QTimer.singleShot(260, self, lambda: self._settings_scroll.ensureWidgetVisible(target))
+        self._locate(target)
 
     def _preview_motion(self, checked):
         self.window().setProperty("reduceMotion", checked)

@@ -129,7 +129,8 @@ def test_ctrl_k_and_real_direct_compression_without_yingjian(host, local_env, qt
     assert w.stack.currentIndex() == 16 and not w.scope_bar._dialog
     p = w._pages[16].intake
     assert p.isVisible()
-    QTest.keyClick(p.direct, Qt.Key_Space)
+    QTest.mouseClick(p.modes, Qt.LeftButton, pos=p.modes.tabRect(1).center())
+    assert p.mode == "direct"
     monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *args: ([str(target)], ""))
     click(p.files_button)
     wait(p, qtbot, "paired")
