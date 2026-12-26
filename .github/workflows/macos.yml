@@ -1,0 +1,24 @@
+name: macOS compatibility
+
+# macOS 只做源码兼容性验证。单独排队，避免调度超时连带取消 Windows 发布。
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-compatibility-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    uses: ./.github/workflows/platform_tests.yml
+    with:
+      os: macos-15-intel
+      python: "3.12"
+      ref: ${{ github.ref }}

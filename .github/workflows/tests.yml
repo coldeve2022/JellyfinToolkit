@@ -98,12 +98,6 @@ jobs:
   # ─────────────────────────────────────────────────────────────
   test:
     name: 测试 (Python ${{ matrix.python }} / ${{ matrix.os }})
-    timeout-minutes: 40
-    runs-on: ${{ matrix.os }}
-    # macOS 不是发布平台（README 写明"可源码运行、未做发布验证"）。它的 Qt
-    # offscreen 在 runner 上会偶发进程级崩溃（exit 138，pytest 连 junit 都写不出来），
-    # 重跑就过。让它不阻塞整体流程，但结果颜色照旧保留，信号不丢。
-    continue-on-error: ${{ startsWith(matrix.os, 'macos-') }}
     strategy:
       fail-fast: false
       matrix:
@@ -117,78 +111,14 @@ jobs:
         include:
           - os: ubuntu-22.04
             python: "3.9"
-          # ARM 运行机无容量时，任务可能在启动前被取消，连带阻塞 Windows 发布。
-          # 保留 macOS 上的完整测试，使用 GitHub 托管的 Intel 运行机。
-          - os: macos-15-intel
+          # 与正式 Windows 构建使用同一 Python 版本。macOS 兼容性另见 macos.yml。
+          - os: windows-latest
             python: "3.12"
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ inputs.ref || github.ref }}
-
-      - uses: actions/setup-python@v6
-        with:
-          python-version: ${{ matrix.python }}
-          cache: pip
-
-      - name: 安装 Qt 运行库（Linux）
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxkbcommon0 \
-                                  libdbus-1-3 libfontconfig1 fonts-noto-cjk
-
-      # Windows/macOS/Linux 都用系统包管理器装真 ffmpeg
-      - name: 安装 FFmpeg（Linux）
-        if: runner.os == 'Linux'
-        run: sudo apt-get install -y ffmpeg
-
-      - name: 安装 FFmpeg（macOS）
-        if: runner.os == 'macOS'
-        run: brew install ffmpeg
-
-      - name: 安装 FFmpeg（Windows）
-        if: runner.os == 'Windows'
-        run: |
-          choco install ffmpeg -y --no-progress
-          echo "$env:ChocolateyInstall\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-
-      - name: 安装 Python 依赖
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-dev.txt
-
-      - name: 环境自检（确认 ffmpeg 真的可用）
-        run: python main.py --doctor
-
-      - name: 运行测试
-        id: pytest
-        continue-on-error: true
-        env:
-          QT_QPA_PLATFORM: offscreen
-          # 测试期间把数据目录钉到临时路径，确保绝不写仓库
-          JELLYFIN_TOOLKIT_DATA_DIR: ${{ runner.temp }}/jellyfin-toolkit-ci
-        run: python -m pytest tests -q --tb=line -rf --junitxml="${{ runner.temp }}/junit.xml"
-
-      # 日志要登录才能看，注解不用。失败时把用例名和原因直接抛成注解，
-      # 否则只能看到一句 "Process completed with exit code 1"。
-      - name: 汇总失败用例
-        if: steps.pytest.outcome == 'failure'
-        env:
-          JUNIT_XML: ${{ runner.temp }}/junit.xml
-        run: python tools/dev/ci_test_summary.py
-
-      - name: 确认测试没有污染工作区
-        shell: bash
-        run: |
-          set -e
-          dirty=$(git status --porcelain)
-          if [ -n "$dirty" ]; then
-            echo "$dirty"
-            echo "::error::测试在仓库里留下了文件"
-            exit 1
-          fi
-          echo "工作区干净 ✅"
+    uses: ./.github/workflows/platform_tests.yml
+    with:
+      os: ${{ matrix.os }}
+      python: ${{ matrix.python }}
+      ref: ${{ inputs.ref || github.ref }}
 
   # ─────────────────────────────────────────────────────────────
   # 静态检查
