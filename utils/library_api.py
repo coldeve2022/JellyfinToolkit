@@ -114,6 +114,8 @@ def _iter_pages(server: str, api_key: str, user_id: Optional[str],
     """分页产出条目列表。"""
     base = normalize_server_url(server)
     path = f"/Users/{user_id}/Items" if user_id else "/Items"
+    from utils.media_server import checked_item_page
+    seen, total = set(), None
     start = 0
     while True:
         if should_stop and should_stop():
@@ -128,12 +130,9 @@ def _iter_pages(server: str, api_key: str, user_id: Optional[str],
             "enableTotalRecordCount": "true",
         })
         _code, data = _req("GET", f"{base}{path}?{params}", api_key, timeout=45)
-        if not isinstance(data, dict):
-            raise LibraryApiError("服务器返回的不是预期的条目列表")
-        items = data.get("Items") or []
-        total = data.get("TotalRecordCount") or (start + len(items))
+        items, total = checked_item_page(data, start, total, seen, LibraryApiError)
         yield items
-        start += _PAGE_SIZE
+        start += len(items)
         if log:
             log(f"  已获取 {min(start, total)}/{total}")
         if start >= total or not items:

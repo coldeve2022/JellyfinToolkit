@@ -24,13 +24,19 @@ class HistoryLoadWorker(QThread):
         super().__init__(parent)
         self.store = store
         self.page_size = page_size
-        self._stopped = Event()
+        self._stop_event = Event()
         self._rendered = Event()
         #: 有过多少次"界面没在超时内确认"，用于诊断；正常流程应恒为 0
         self.ack_timeouts = 0
 
+    @property
+    def _stopped(self):
+        # TaskManager consumes a boolean. Event objects themselves are truthy
+        # even when clear, making a successful history read look cancelled.
+        return self._stop_event.is_set()
+
     def stop(self):
-        self._stopped.set()
+        self._stop_event.set()
         self._rendered.set()
 
     def acknowledge(self):
@@ -42,26 +48,26 @@ class HistoryLoadWorker(QThread):
         pages = self.store.iter_history_pages(self.page_size)
         try:
             for page in pages:
-                if self._stopped.is_set():
+                if self._stopped:
                     break
                 self._rendered.clear()
                 summary.update(read=page['next_offset'], total=page['total'])
                 summary['loaded'] += len(page['records'])
                 self.page_ready.emit(page)
                 deadline = time.monotonic() + ACK_TIMEOUT_SECONDS
-                while not self._stopped.is_set() and not self._rendered.wait(.05):
+                while not self._stopped and not self._rendered.wait(.05):
                     if time.monotonic() >= deadline:
                         # 界面迟迟不确认：不再等。宁可少一次"等渲染"的节流，
                         # 也不能把整个页面的任务队列堵死。
                         self.ack_timeouts += 1
                         summary['ack_timeouts'] = self.ack_timeouts
                         break
-                if self._stopped.is_set():
+                if self._stopped:
                     break
         except Exception as exc:
             summary['error'] = str(exc)
             self.error.emit(str(exc))
         finally:
             pages.close()
-            summary['cancelled'] = self._stopped.is_set()
+            summary['cancelled'] = self._stopped
             self.result.emit(summary)

@@ -2,7 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import os
 from pathlib import Path
-from threading import RLock
+from threading import BoundedSemaphore, RLock
 import time
 from copy import copy, deepcopy
 
@@ -31,8 +31,8 @@ class CensorScanWorker(QThread):
         if hasattr(service, 'cfg'):
             self._service.cfg = deepcopy(service.cfg)
         self._workers = max(1, min(int(workers or 1), 16, max(1, (os.cpu_count() or 2) // 2)))
-        if options.detect_visual:
-            pixels = int(service._cfg_get('censor_sample_width', 960)) * int(service._cfg_get('censor_sample_height', 540))
+        if options.detect_visual or self._capture_only:
+            pixels = int(service._cfg_get('censor_sample_width', 1280)) * int(service._cfg_get('censor_sample_height', 720))
             retained = min(60, int(getattr(options, 'evidence_frames', None)
                 or service._cfg_get('censor_candidates', 18))) + 26
             per_file = max(1, pixels * retained)
@@ -50,6 +50,18 @@ class CensorScanWorker(QThread):
                             deferred=0,review=0,manual=0,low_risk=0,images_added=0)
         self._phase, self._preparation = '发现文件', ''
         self.stats = {}
+        self.delivery_gate = None
+
+    def limit_delivery(self, capacity=160):
+        """Opt in only for consumers that acknowledge render and discard events."""
+        self.delivery_gate = BoundedSemaphore(capacity)
+
+    def _deliver(self, result):
+        if self.delivery_gate is not None:
+            while not self.delivery_gate.acquire(timeout=.05):
+                if self._stopped:
+                    return
+        self.item_done.emit(result)
 
     def stop(self):
         self._stopped = True
@@ -103,9 +115,10 @@ class CensorScanWorker(QThread):
         from utils.media_types import is_video
         if not self._capture_only:
             self.jobs.enqueue_sources(self._paths, manual=self._manual_deferred)
-        errors = []
+        errors = False
         def note(message):
-            errors.append(message)
+            nonlocal errors
+            errors = True
             self.logged.emit(message)
         files, batch = [], []
         for path in iter_media_files(self._paths,
@@ -129,18 +142,20 @@ class CensorScanWorker(QThread):
         if self._stopped:
             return
         for source in self._paths:
+            if self._stopped:
+                return
             if not os.path.exists(source) and is_video(source):
                 missing = VideoVerdict(path=source,status=ProcessingStatus.FAILED,
                                       error='文件已不存在或不可访问')
                 if not self._capture_only:
                     self.jobs.enqueue([source])
-                    self.jobs.finished(missing)
-                    self.jobs.finish_sources([source])
                 else:
                     missing.detector_runs['review.frames'] = dict(status='failed', added=0,
                         sampled=0, requested=self._options.evidence_frames, error=missing.error)
-                    self.item_done.emit(missing)
-                self._counts['failed'] += 1
+                self._counts['total'] += 1
+                self._complete_result(missing, "输入文件不可用")
+                if not self._capture_only:
+                    self.jobs.finish_sources([source])
         if not errors and not self._capture_only:
             self.jobs.finish_sources(self._paths)
         elif errors:
@@ -148,9 +163,9 @@ class CensorScanWorker(QThread):
             self.error.emit(self.stats['error'])
         self._paths = files
         self._phase = '读取线索'
-        self._counts['total'] = len(files)
+        self._counts['total'] = len(files) + self._completed
         self._publish(force=True)
-        ordered, reused = [], []
+        ordered = []
         for index,path in enumerate(files):
             if self._stopped:
                 return
@@ -163,7 +178,9 @@ class CensorScanWorker(QThread):
             if self._stopped:
                 return
             if cached is not None:
-                reused.append((cached, reason))
+                # A verdict may contain dozens of evidence records. It can be
+                # delivered now instead of retaining all hits until discovery ends.
+                self._complete_result(cached, reason)
             elif not self._capture_only and should_defer(priority, self._options, authorized=self.jobs.authorized(path),
                               manual_requested=self._manual_deferred):
                 self.jobs.defer(path)
@@ -172,13 +189,9 @@ class CensorScanWorker(QThread):
                 ordered.append((priority,path,reason))
             self._preparation = f'{index+1}/{len(files)} · {Path(path).name}'
             self._publish()
-        self._counts['total'] = len(ordered) + len(reused)
+        self._counts['total'] = len(ordered) + self._completed
         self._phase = '补抓证据图' if self._capture_only else '分析视频'
         self._publish(force=True)
-        for result, reason in reused:
-            if self._stopped:
-                return
-            self._complete_result(result, reason)
         paths = iter(sorted(ordered))
         with ThreadPoolExecutor(max_workers=self._workers) as pool:
             futures = {}
@@ -195,7 +208,7 @@ class CensorScanWorker(QThread):
                 if self._capture_only:
                     future = pool.submit(self._service.refresh_evidence, path,
                         count=self._options.evidence_frames or 24,
-                        base=self._evidence_bases.get(path), **kwargs)
+                        base=self._evidence_bases.pop(path, None), **kwargs)
                 else:
                     future = pool.submit(self._service.probe, path, self._options, **kwargs)
                 futures[future] = (path,reason)
@@ -222,6 +235,13 @@ class CensorScanWorker(QThread):
         result.scheduling_note = reason
         if not self._capture_only:
             self.jobs.finished(result)
+        cancelled = (result.detector_runs.get('review.frames', {}).get('status') == 'cancelled'
+                     if self._capture_only else result.status is ProcessingStatus.CANCELLED)
+        if cancelled:
+            # Pending files stay resumable. A cancelled attempt is neither a
+            # completed file nor an error, and must not replace a valid display.
+            self._stopped = True
+            return
         with self._lock:
             self._completed += 1
             self._counts['completed'] = self._completed
@@ -237,5 +257,5 @@ class CensorScanWorker(QThread):
             if key in ('review', 'manual', 'low_risk', 'failed'):
                 self._counts[key] += 1
             self._publish()
-        self.item_done.emit(result)
+        self._deliver(result)
         self.progressed.emit(self._completed, self._counts['total'])

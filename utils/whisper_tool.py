@@ -37,6 +37,7 @@ __all__ = [
     "search_infer_exe",
     "probe",
     "build_command",
+    "output_formats",
     "find_infer_source",
     "is_encoding_patched",
     "patch_encoding",
@@ -149,7 +150,8 @@ def _exe_in(directory: Path) -> Optional[Path]:
 
 
 def search_infer_exe(
-    configured: str = "", extra_dirs: Optional[list] = None, time_budget: float = 12.0, log=None
+    configured: str = "", extra_dirs: Optional[list] = None, time_budget: float = 12.0, log=None,
+    *, should_stop=None,
 ) -> dict:
     """定位 ``infer.exe``，**连搜索过程一起返回**（界面要用它解释"搜了哪儿"）。
 
@@ -162,38 +164,23 @@ def search_infer_exe(
     """
     from utils import tool_search
 
-    if configured:
-        hit = tool_search.exe_in_dir(Path(configured.strip().strip('"')), (EXE_NAME,))
-        if hit:
-            return {
-                "path": hit,
-                "source": "设置里指定的位置",
-                "scanned": 0,
-                "elapsed": 0.0,
-                "stopped_early": False,
-            }
-    for d in candidate_dirs("", extra=extra_dirs):
-        hit = tool_search.exe_in_dir(d, (EXE_NAME,))
-        if hit:
-            return {
-                "path": hit,
-                "source": f"已知常见位置：{d}",
-                "scanned": 0,
-                "elapsed": 0.0,
-                "stopped_early": False,
-            }
+    def known_dirs():
+        # Discover drives only if the configured path failed.
+        yield from candidate_dirs("", extra=extra_dirs)
+
     return tool_search.find_executable(
-        (EXE_NAME,), SEARCH_KEYWORDS, extra_dirs=extra_dirs, time_budget=time_budget, log=log
+        (EXE_NAME,), SEARCH_KEYWORDS, configured=configured, extra_dirs=known_dirs(),
+        time_budget=time_budget, log=log, should_stop=should_stop,
     )
 
 
-def find_infer_exe(configured: str = "", extra_dirs: Optional[list] = None) -> Optional[Path]:
+def find_infer_exe(configured: str = "", extra_dirs: Optional[list] = None, *, should_stop=None) -> Optional[Path]:
     """定位 ``infer.exe``；找不到返回 ``None``（**不抛异常**）。
 
     ``configured`` 允许直接指向 exe 本身，也允许指向它所在的目录 ——
     用户在设置里两种填法都会出现，没必要让他们猜。
     """
-    return search_infer_exe(configured, extra_dirs)["path"]
+    return search_infer_exe(configured, extra_dirs, should_stop=should_stop)["path"]
 
 
 # ── 能力探测 ────────────────────────────────────────────────
@@ -206,36 +193,35 @@ def parse_options(help_text: str):
     return parse_cli_options(help_text)
 
 
-def probe(infer_exe: Path, timeout: int = 60) -> dict:
+def probe(infer_exe: Path, timeout: int = 60, *, should_stop=None) -> dict:
     """问工具"你会什么"：读 ``--help``，返回它支持的选项集合。
 
     这是本模块的核心：**参数按探测结果决定**，不写死。
     探测失败（工具坏了 / 版本不认 ``--help``）时不抛异常，而是返回
-    ``ok=False`` 让界面照常可用（退回到"只传必需参数"的最小命令）。
+    ``ok=False`` 让界面照常可用（仍按未探测处理）。
     """
     info = {"ok": False, "options": set(), "raw": "", "error": ""}
     if not infer_exe or not Path(infer_exe).is_file():
         info["error"] = f"找不到可执行文件：{infer_exe}"
         return info
-    try:
-        proc = subprocess.run(
-            [str(infer_exe), "--help"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            creationflags=_no_window_flags(),
-        )
-    except (OSError, subprocess.SubprocessError) as e:
-        info["error"] = f"无法运行 {EXE_NAME}：{e}"
-        return info
-    text = (proc.stdout or "") + (proc.stderr or "")
+    if should_stop is not None:
+        from utils.engine_output import probe_output
+        code, text = probe_output([str(infer_exe), "--help"], timeout, should_stop)
+    else:
+        try:
+            proc = subprocess.run(
+                [str(infer_exe), "--help"], capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=timeout, creationflags=_no_window_flags(),
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            info["error"] = f"无法运行 {EXE_NAME}：{e}"
+            return info
+        code, text = proc.returncode, (proc.stdout or "") + (proc.stderr or "")
     info["raw"] = text
     options = parse_options(text)
-    if not options:
+    if code or not (options - {"--help", "--version"}):
         info["error"] = (
-            f"{EXE_NAME} 没有输出版本/选项信息（退出码 {proc.returncode}）。"
+            f"{EXE_NAME} 未能提供有效的参数列表（退出码 {code}）。"
             "可能不是预期的那个工具，或文件已损坏。"
         )
         return info
@@ -272,6 +258,15 @@ def default_audio_suffixes(video_extensions=None) -> str:
 # ── 命令行构建 ──────────────────────────────────────────────
 
 
+def output_formats(value: str) -> list[str]:
+    """Validate the same formats for the command and the output transaction."""
+    parts = [item.strip().lstrip(".").lower() for item in (value or "").split(",")]
+    formats = list(dict.fromkeys(item for item in parts if item)) or ["srt"]
+    if any(fmt not in _SUB_FORMATS for fmt in formats):
+        raise ValueError("字幕输出格式仅支持 srt、vtt、txt、lrc，多种格式请用英文逗号分隔。")
+    return formats
+
+
 def build_command(
     infer_exe,
     media_path,
@@ -293,6 +288,7 @@ def build_command(
     merge_max_duration_ms: int = 0,
     vad_threshold: float = 0.0,
     generation_config: str = "",
+    task: str = "",
 ) -> list:
     """拼出调用 ``infer.exe`` 的命令行（列表形式，不经过 shell）。
 
@@ -332,6 +328,8 @@ def build_command(
         add("--output_dir", output_dir)
     if generation_config and has("--generation_config"):
         add("--generation_config", generation_config)
+    if task and options is not None and "--task" in options:
+        add("--task", task)
     if overwrite and has("--overwrite"):
         cmd.append("--overwrite")
     # 语言：**上游没有这个参数**（模型自带语言能力），探测不到就不传。
@@ -339,9 +337,9 @@ def build_command(
         add("--language", language)
     if enable_batching and has("--enable_batching"):
         cmd.append("--enable_batching")
-        if batch_size:
+        if batch_size and has("--batch_size"):
             add("--batch_size", int(batch_size))
-        if max_batch_size:
+        if max_batch_size and has("--max_batch_size"):
             add("--max_batch_size", int(max_batch_size))
     if merge_segments is True and has("--merge_segments"):
         cmd.append("--merge_segments")
@@ -374,9 +372,24 @@ def skipped_arguments(requested: dict, options: Optional[set]) -> list:
         ("sub_formats", "--sub_formats"),
         ("output_dir", "--output_dir"),
         ("language", "--language"),
+        ("generation_config", "--generation_config"),
+        ("vad_threshold", "--vad_threshold"),
+        ("enable_batching", "--enable_batching"),
+        ("batch_size", "--batch_size"),
+        ("max_batch_size", "--max_batch_size"),
     ):
+        if key == "model" and "--model" in options:
+            continue
+        if key in ("batch_size", "max_batch_size") and (
+            not requested.get("enable_batching") or "--enable_batching" not in options
+        ):
+            continue
         if requested.get(key) and flag not in options:
             out.append(f"{key}（{flag}）")
+    if requested.get("merge_segments") is not None:
+        flag = "--merge_segments" if requested["merge_segments"] else "--no_merge_segments"
+        if flag not in options:
+            out.append(f"merge_segments（{flag}）")
     return out
 
 

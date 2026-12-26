@@ -11,6 +11,7 @@ from PySide6.QtCore import QThread, Signal
 from utils import library_source
 from utils.library import summarize
 from utils.state_context import resolved_identity, state_context
+from workers.library_snapshot import deliver_catalog
 
 
 class IngestWorker(QThread):
@@ -45,7 +46,7 @@ class IngestWorker(QThread):
                 raise library_source.CollectionCancelled("采集已取消；未发布部分统计")
             summary = summarize(items)
             user, source = resolved_identity(items, self.source)
-            self.finished.emit({"items": items, "summary": summary, "status": "succeeded",
+            deliver_catalog(self, {"items": items, "summary": summary, "status": "succeeded",
                                 "source_context": state_context(self.source, items),
                                 "resolved_user_id": user, "resolved_source_identity": source})
         except library_source.CollectionCancelled as e:

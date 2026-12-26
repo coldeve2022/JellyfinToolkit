@@ -146,13 +146,15 @@ def cfg():
 
 
 @pytest.fixture
-def page(qapp, cfg):
+def page(qapp, qtbot, cfg):
     from ui.pages.censorship import CensorshipPage
+    from ui.services import busy
 
     cfg.release_auto_lookup = False
     widget = CensorshipPage(cfg)
     yield widget
     widget.shutdown()
+    qtbot.waitUntil(lambda: not busy(widget), timeout=5000)
 
 
 def test_columns_split_conclusion_and_process(page):

@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (QWidget, QFormLayout, QVBoxLayout, QHBoxLayout, Q
                               QDialog, QDialogButtonBox, QScrollArea, QMessageBox, QComboBox)
 
 from ui.services import events, start_task
+from ui.disclosure import Disclosure
 
 
 class ReleaseSettings(QWidget):
@@ -13,7 +14,7 @@ class ReleaseSettings(QWidget):
         super().__init__(parent)
         self._cfg = cfg
         layout = QVBoxLayout(self)
-        form = QFormLayout()
+        form = self._form = QFormLayout()
         form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         self.enabled = QCheckBox("启用版本检索")
         self.enabled.setChecked(cfg.release_enabled)
@@ -36,12 +37,13 @@ class ReleaseSettings(QWidget):
             control.setChecked(name in cfg.release_supjav_engines)
             self.engines[name] = control
             row.addWidget(control)
-        form.addRow("Supjav 索引引擎", row)
+        self._engine_row = row
         self.supjav_mode = QComboBox()
         for label, value in (('站内优先，索引补充', 'auto'), ('只查站内', 'direct'), ('只查索引（兼容）', 'index')):
             self.supjav_mode.addItem(label, value)
         self.supjav_mode.setCurrentIndex(max(0, self.supjav_mode.findData(cfg.release_supjav_mode)))
         form.addRow('Supjav 检索方式', self.supjav_mode)
+        form.addRow("Supjav 索引引擎", self._engine_row)
         self.browser_button = QPushButton('连接 / 验证 Supjav 浏览器会话…')
         self.browser_button.clicked.connect(self._open_supjav)
         form.addRow(self.browser_button)
@@ -51,6 +53,9 @@ class ReleaseSettings(QWidget):
         self.bypass.setPlaceholderText("可选的 FlareSolverr 兼容地址")
         form.addRow("代理", self.proxy)
         form.addRow("Cloudflare 旁路", self.bypass)
+        limits = QWidget()
+        limit_form = self._limit_form = QFormLayout(limits)
+        limit_form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         self.numbers = {}
         for key, label, low, high, floating in (
             ("release_timeout", "单请求超时（秒）", 3, 300, True),
@@ -66,18 +71,36 @@ class ReleaseSettings(QWidget):
             control.setRange(low, high)
             control.setValue(getattr(cfg, key))
             self.numbers[key] = control
-            form.addRow(label, control)
+            limit_form.addRow(label, control)
         layout.addLayout(form)
+        self.limits = Disclosure("超时、请求限制与缓存", limits)
+        layout.addWidget(self.limits)
         self.btn_test = QPushButton("测试当前填写的连接（不保存）")
         self.btn_test.clicked.connect(self._test)
         layout.addWidget(self.btn_test)
         self.output = QPlainTextEdit()
         self.output.setReadOnly(True)
         self.output.setMaximumHeight(130)
+        self.output.hide()
         layout.addWidget(self.output)
         self._check = None
+        self.sources["supjav"].toggled.connect(self._dependencies)
+        self.supjav_mode.currentIndexChanged.connect(self._dependencies)
+        self.bypass.textChanged.connect(self._dependencies)
+        self.enabled.toggled.connect(self._dependencies)
+        self._dependencies()
         self._loaded_values = self.values()
         events.config_changed.connect(self.reload)
+
+    def _dependencies(self):
+        """Hide irrelevant fields, retaining their draft for the next mode switch."""
+        site = self.sources["supjav"].isChecked()
+        mode = self.supjav_mode.currentData()
+        self._form.setRowVisible(self.auto, self.enabled.isChecked())
+        self._form.setRowVisible(self.supjav_mode, site)
+        self._form.setRowVisible(self._engine_row, site and mode != "direct")
+        self._form.setRowVisible(self.browser_button, site and mode != "index")
+        self._limit_form.setRowVisible(self.numbers["release_bypass_timeout"], bool(self.bypass.text().strip()))
 
     def _set_one(self, name, new):
         """把单个字段写进对应控件（reload 与 reset_to_defaults 共用）。"""
@@ -161,14 +184,26 @@ class ReleaseSettings(QWidget):
         draft = deepcopy(self._cfg)
         for name, value in self.values().items():
             setattr(draft, name, value)
-        self.output.clear()
+        self.output.show()
+        if not draft.release_sources:
+            self.output.setPlainText("请勾选至少一个要测试的来源。")
+            return
+        self.output.setPlainText("正在测试已选来源…")
         self._check = ConnectionCheck(draft, self)
         self._check.line.connect(self.output.appendPlainText)
-        self._check.passed.connect(lambda ok, total: self.output.appendPlainText(f"完成：{ok}/{total} 项通过"))
-        start_task(self, self._check, "测试版本检索连接")
+        worker = self._check
+        worker.passed.connect(lambda ok, total: self.output.appendPlainText(
+            f"完成：{ok}/{total} 项通过") if not worker._stopped else None)
+        worker.finished.connect(lambda: self.output.appendPlainText("已取消测试") if worker._stopped else None)
+        if not start_task(self, worker, "测试版本检索连接"):
+            self.output.setPlainText("测试未启动，请检查任务中心。")
 
 
 def edit_release_settings(cfg, parent=None):
+    # Route the shortcut to the existing editor, retaining unsaved values.
+    open_section = getattr(parent.window(), "open_settings_section", None) if parent else None
+    if callable(open_section):
+        return open_section("版本检索")
     dialog = QDialog(parent)
     dialog.setWindowTitle("版本检索设置")
     dialog.resize(580, 720)

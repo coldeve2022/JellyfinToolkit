@@ -121,9 +121,14 @@ class TestWorkerLifecycle:
         actual_popen = subprocess.Popen
 
         def launch(cmd, **kwargs):
-            if Path(cmd[0]).name.lower().startswith("ffmpeg"):
+            # subprocess is shared by the encoder probe and repair worker.
+            # Leave the real probe alone and suspend only the repair command.
+            if Path(cmd[0]).name.lower().startswith("ffmpeg") and "-err_detect" in cmd:
                 observed["cmd"] = cmd
-                return actual_popen([sys.executable, "-c", "import time;time.sleep(30)"], **kwargs)
+                observed["proc"] = actual_popen(
+                    [sys.executable, "-c", "import time;time.sleep(30)"], **kwargs
+                )
+                return observed["proc"]
             return actual_popen(cmd, **kwargs)
 
         # 先生成测试视频：subprocess 是同一个模块对象，
@@ -135,16 +140,25 @@ class TestWorkerLifecycle:
 
         w = FFmpegRepairWorker([str(v)], "repair", CODEC, HW, crf=30)
         w.start()
-
-        # 轮询到子进程真的出现再停；断言"确实观察到了"，避免变成空测
-        deadline = time.monotonic() + 10
-        while w._current_process is None and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert w._current_process is not None, "没有观察到子进程，中断路径未被覆盖"
-        assert observed.get("cmd"), "假进程没被调用，说明 worker 没走到 ffmpeg 分支"
-
-        w.stop()
-        assert w.wait(10000), "worker 未能在 stop() 后结束"
+        try:
+            deadline = time.monotonic() + 10
+            while w._current_process is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert w._current_process is not None, "没有观察到子进程，中断路径未被覆盖"
+            assert observed.get("cmd"), "假进程没被调用，说明 worker 没走到 ffmpeg 分支"
+            assert w._current_process is observed["proc"] and observed["proc"].poll() is None
+            assert str(v) in observed["cmd"]
+            temp = Path(observed["cmd"][-1])
+            assert temp.name.startswith("temp_repair_") and temp.is_file()
+            w.stop()
+            assert w.wait(10000), "worker 未能在 stop() 后结束"
+            assert observed["proc"].poll() is not None
+        finally:
+            # Do not let a failed assertion destroy a live QThread. The original
+            # timing assertions above still fail even if cleanup takes longer.
+            if w.isRunning():
+                w.stop()
+                w.wait()
 
         assert v.read_bytes() == original, "中断不得改动原文件"
         assert not list(tmp_path.glob("temp_*")), "中断后不得残留临时文件"

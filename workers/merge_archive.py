@@ -4,8 +4,56 @@ from __future__ import annotations
 
 from PySide6.QtCore import QThread, Signal
 
-from utils.merge_archive import mark_entry_rolled_back, restore_entry
+from utils.merge_archive import archive_group_for_merge, mark_entry_rolled_back, restore_entry
 from utils.merge import finalize_legacy_merged_output
+from utils.task_progress import BatchProgress
+
+
+class ArchiveBatchWorker(QThread):
+    """Always report committed groups, including when cancellation interrupts the next one."""
+
+    result = Signal(object)
+    task_status = Signal(object)
+    progress = Signal(int)
+
+    def __init__(self, cfg, tasks):
+        super().__init__()
+        self.cfg = cfg
+        self.tasks = tasks
+        self._stopped = False
+
+    def stop(self):
+        self._stopped = True
+
+    def run(self):
+        rows = []
+        self.stats = {"results": rows, "fail": 0}
+        batch = BatchProgress(len(self.tasks), "备份原分集并安装合并产物", self.task_status.emit)
+        try:
+            for index, (number, info) in enumerate(self.tasks, 1):
+                if self._stopped:
+                    break
+                label = info.get("display_number") or number
+                batch.start(label)
+                # archive_group_for_merge persists the entire session itself.
+                ok, entries, errors, output = archive_group_for_merge(
+                    self.cfg, label, info.get("originals") or [], info.get("output") or "",
+                    should_stop=lambda: self._stopped,
+                )
+                rows.append(dict(number=number, ok=ok, entries=entries, errors=errors, output=output))
+                if not ok and self._stopped:
+                    break
+                if not ok:
+                    self.stats["fail"] += 1
+                    self.stats.setdefault("error", "；".join(errors) or "安装合并产物失败")
+                batch.finish(ok)
+                self.progress.emit(index * 100 // len(self.tasks))
+        except Exception as exc:
+            self.stats["fail"] += 1
+            self.stats["error"] = str(exc) or type(exc).__name__
+        finally:
+            self.stats["cancelled"] = self._stopped
+            self.result.emit(self.stats)
 
 
 class RollbackWorker(QThread):
@@ -41,9 +89,13 @@ class RollbackWorker(QThread):
                     self.log.emit(f"❌ 恢复失败: {name} — {detail}")
                 if total:
                     self.progress.emit(int((i + 1) / total * 100))
+        except Exception as exc:
+            fail += 1
+            fails.append(("rollback", str(exc)))
+            self.log.emit(f"恢复未完成：{exc}")
         finally:
-            self.log.emit(f"回滚完成：成功 {ok} / 失败 {fail}")
-            self.finished.emit({"ok": ok, "fail": fail, "fails": fails})
+            self.log.emit(f"{'已停止' if self._stopped else '回滚结束'}：成功 {ok} / 失败 {fail}")
+            self.finished.emit({"ok": ok, "fail": fail, "fails": fails, "cancelled": self._stopped})
 
 
 class LegacyMergeRenameWorker(QThread):

@@ -19,6 +19,9 @@ REM ===========================================================
 set "PYBIN="
 set "PYARGS="
 
+REM Diagnostics must never create an environment or install anything.
+if /i "%~1"=="--check" goto :check
+
 if exist ".venv\Scripts\python.exe" (
   set "PYBIN=.venv\Scripts\python.exe"
   goto :verify
@@ -58,19 +61,28 @@ if not exist ".venv\Scripts\python.exe" (
   set "PYARGS="
 )
 
-"%PYBIN%" %PYARGS% -c "import PySide6" >nul 2>nul
+"%PYBIN%" %PYARGS% -c "import PySide6, numpy; from PySide6 import QtWidgets" >nul 2>nul
 if errorlevel 1 (
   echo [SETUP] Installing dependencies with %PYBIN% ...
   "%PYBIN%" %PYARGS% -m pip install -r requirements.txt || goto :fail
+  "%PYBIN%" %PYARGS% -c "import PySide6, numpy; from PySide6 import QtWidgets" || goto :fail
 )
 
-if /i "%~1"=="--check" (
-  "%PYBIN%" %PYARGS% -c "import sys, PySide6; print('[check]', sys.version.split()[0], '/ PySide6', PySide6.__version__)"
-  exit /b 0
+REM Do not start a second console. The .pyw wrapper reports startup errors.
+if exist ".venv\Scripts\pythonw.exe" (
+  start "" "%~dp0.venv\Scripts\pythonw.exe" "%~dp0main.pyw"
+) else (
+  "%PYBIN%" %PYARGS% "%~dp0main.py"
 )
+exit /b %ERRORLEVEL%
 
-start "" "%PYBIN%" %PYARGS% "%~dp0main.py"
-exit /b 0
+:check
+if not exist ".venv\Scripts\python.exe" (
+  echo [ERROR] Project environment is missing.
+  exit /b 1
+)
+".venv\Scripts\python.exe" -c "import sys, PySide6, numpy; from PySide6 import QtWidgets; print('[check]', sys.version.split()[0], '/ PySide6', PySide6.__version__, '/ NumPy', numpy.__version__)"
+exit /b %ERRORLEVEL%
 
 :fail
 echo.

@@ -58,6 +58,9 @@ def _pick(candidates: tuple[str, ...], cache_key: str) -> str:
     if cache_key in _cache:
         return _cache[cache_key]
     available = _family_set()
+    if not available:
+        # 自检可能早于 QApplication。不要把此时的兜底字体缓存到 GUI 生命周期。
+        return candidates[-1] if candidates else ""
     chosen = ""
     for name in candidates:
         if name in available:

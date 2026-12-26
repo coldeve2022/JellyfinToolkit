@@ -58,7 +58,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "subtitle_extensions": list(DEFAULT_SUBTITLE_EXTENSIONS),
     "video_extensions": list(DEFAULT_VIDEO_EXTENSIONS),
     "min_video_size_mb": 10,
-    "theme": "dark",
+    "theme": "light",
+    "reduce_motion": False,
     # "" = 自动探测本机真正可用的编码器（推荐）；也可显式写 h264_nvenc / h264_amf / h264_qsv / libx264
     "ffmpeg_gpu_codec": "",
     # "" = 自动；可选 cuda / dxva2 / d3d11va / qsv / vaapi / videotoolbox / none
@@ -93,6 +94,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "jellyfin_api_key": "",
     # 分集合并
     "merge_ffmpeg_path": "",
+    "yj_cli": "",
+    "yj_catalogue": "",
     "merge_output_container": "mp4",
     "merge_original_subfolder": "_merged_originals",
     # 确认替换后的备份根目录（建议指向大容量盘）。
@@ -392,7 +395,7 @@ def _coerce_config(data: dict) -> dict:
                 out[key] = float(value)
                 if not math.isfinite(out[key]):
                     out[key] = default
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 out[key] = default
         else:
             out[key] = value if isinstance(value, str) else default
@@ -476,6 +479,23 @@ def heal_config(data: dict) -> tuple[dict, list[str]]:
     return data, notes
 
 
+def _read_config_file() -> dict:
+    """Only an absent file is a new profile. Never equate other errors with {}."""
+    try:
+        with CONFIG_FILE.open("r", encoding="utf-8-sig") as stream:
+            data = json.load(stream)
+        if not isinstance(data, dict):
+            raise ValueError("配置顶层必须是 JSON 对象")
+        return data
+    except FileNotFoundError:
+        return {}
+    except (ValueError, OSError, RecursionError) as exc:
+        raise OSError(
+            f"无法读取配置文件（{type(exc).__name__}），已阻止覆盖。"
+            f"请检查文件内容与权限，修复后重启。\n{CONFIG_FILE}"
+        ) from exc
+
+
 @dataclass
 class ToolkitConfig:
     """全局配置数据类，支持 JSON 持久化。"""
@@ -495,6 +515,7 @@ class ToolkitConfig:
     video_extensions: List[str] = field(default_factory=lambda: list(DEFAULT_CONFIG["video_extensions"]))
     min_video_size_mb: int = DEFAULT_CONFIG["min_video_size_mb"]
     theme: str = DEFAULT_CONFIG["theme"]
+    reduce_motion: bool = DEFAULT_CONFIG["reduce_motion"]
     ffmpeg_gpu_codec: str = DEFAULT_CONFIG["ffmpeg_gpu_codec"]
     ffmpeg_hardware_accel: str = DEFAULT_CONFIG["ffmpeg_hardware_accel"]
     transcode_crf: int = DEFAULT_CONFIG["transcode_crf"]
@@ -514,6 +535,8 @@ class ToolkitConfig:
     jellyfin_server: str = DEFAULT_CONFIG["jellyfin_server"]
     jellyfin_api_key: str = DEFAULT_CONFIG["jellyfin_api_key"]
     merge_ffmpeg_path: str = DEFAULT_CONFIG["merge_ffmpeg_path"]
+    yj_cli: str = DEFAULT_CONFIG["yj_cli"]
+    yj_catalogue: str = DEFAULT_CONFIG["yj_catalogue"]
     merge_output_container: str = DEFAULT_CONFIG["merge_output_container"]
     merge_original_subfolder: str = DEFAULT_CONFIG["merge_original_subfolder"]
     merge_backup_root: str = DEFAULT_CONFIG["merge_backup_root"]
@@ -623,27 +646,36 @@ class ToolkitConfig:
     # 非持久化：加载时的自愈提示，供界面显示一次
     load_notes: List[str] = field(default_factory=list, compare=False, repr=False)
 
+    @property
+    def load_error(self) -> str:
+        """Non-persistent. Leave normal configuration and snapshot identities intact."""
+        return getattr(self, "_load_error", "")
+
     @classmethod
     def load(cls) -> "ToolkitConfig":
-        """从 JSON 文件加载配置，不存在或损坏时使用默认值。"""
-        if CONFIG_FILE.exists():
-            try:
-                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if isinstance(data, dict):
-                    merged = _coerce_config(data)
-                    merged, notes = heal_config(merged)
-                    cfg = cls(**{k: merged[k] for k in DEFAULT_CONFIG})
-                    cfg.load_notes = notes
-                    return cfg
-            except (json.JSONDecodeError, KeyError, OSError, TypeError, ValueError):
-                pass
-        return cls()
+        """读取失败时禁止自动同步和配置写入，直到修复文件并重新加载。"""
+        try:
+            data = _read_config_file()
+        except OSError as exc:
+            # Never resume a queued metadata write with fallback credentials or
+            # target selection if the previous configuration cannot be read.
+            cfg = cls(censor_sync_nfo=False, censor_sync_jellyfin=False, release_enabled=False,
+                      library_source="api")
+            cfg._load_error = str(exc)
+            cfg.load_notes.append(cfg.load_error)
+            return cfg
+        merged, notes = heal_config(_coerce_config(data))
+        return cls(**{k: merged[k] for k in DEFAULT_CONFIG}, load_notes=notes)
 
     def save(self) -> None:
         """原子写入配置：先写临时文件再 os.replace，避免断电/被杀进程留下坏配置。"""
+        if self.load_error:
+            raise OSError(self.load_error)
+        # Re-read before writing. Keep keys from a newer version or a plug-in
+        # and refuse to overwrite a file that became unreadable since startup.
+        payload = _read_config_file()
+        payload.update({k: v for k, v in asdict(self).items() if k in DEFAULT_CONFIG})
         CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        payload = {k: v for k, v in asdict(self).items() if k in DEFAULT_CONFIG}
         fd, tmp = tempfile.mkstemp(
             dir=str(CONFIG_FILE.parent), prefix=".config-", suffix=".tmp")
         try:
@@ -667,14 +699,19 @@ def find_ffmpeg() -> str | None:
     return find_binary("ffmpeg")
 
 
-def doctor() -> dict[str, Any]:
+def doctor(*, ffmpeg_path=None, should_stop=None) -> dict[str, Any]:
     """环境自检：返回结构化结果，供 CLI ``--doctor`` 与设置页「环境自检」共用。"""
     from utils.tools import configure_tools, probe_hardware, resolve_tool
 
-    cfg = ToolkitConfig.load()
-    configure_tools(cfg.merge_ffmpeg_path, force=True)
-    ffmpeg = resolve_tool("ffmpeg")
-    ffprobe = resolve_tool("ffprobe")
+    if ffmpeg_path is None:
+        cfg = ToolkitConfig.load()
+        configure_tools(cfg.merge_ffmpeg_path, force=True)
+        ffmpeg = resolve_tool("ffmpeg")
+        ffprobe = resolve_tool("ffprobe")
+    else:
+        # The settings page can run diagnostics against an unsaved draft.
+        ffmpeg = resolve_tool("ffmpeg", configured_path=ffmpeg_path)
+        ffprobe = resolve_tool("ffprobe", configured_path=ffmpeg_path)
     info: dict[str, Any] = {
         "data_dir": str(DATA_DIR),
         "config_file": str(CONFIG_FILE),
@@ -684,6 +721,8 @@ def doctor() -> dict[str, Any]:
         "ffmpeg": ffmpeg or "",
         "ffprobe": ffprobe or "",
     }
+    if ffmpeg_path is None and cfg.load_error:
+        info["config_error"] = cfg.load_error
     if ffmpeg:
-        info.update(probe_hardware(ffmpeg))
+        info.update(probe_hardware(ffmpeg, should_stop=should_stop))
     return info

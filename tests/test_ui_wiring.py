@@ -74,9 +74,10 @@ def test_settings_browse_ffmpeg_does_not_raise(qapp, cfg, monkeypatch):
     assert page.input_ffmpeg_path.text().endswith("fake-ffmpeg")
 
 
-def test_settings_probe_hardware_does_not_raise(qapp, cfg, monkeypatch):
+def test_settings_probe_hardware_does_not_raise(qapp, qtbot, cfg, monkeypatch):
     """点「实测本机能力」—— 曾经因为没导入 QApplication 而 NameError。"""
     from ui.pages.settings import SettingsPage
+    from ui.services import busy
     from utils import tools
 
     _silence(monkeypatch)
@@ -88,6 +89,8 @@ def test_settings_probe_hardware_does_not_raise(qapp, cfg, monkeypatch):
 
     page = SettingsPage(cfg)
     page._probe_hardware()
+    # Wait for the queued result before restoring real modal message boxes.
+    qtbot.waitUntil(lambda: not busy(page), timeout=5000)
 
     # 没有 ffmpeg 的分支同样要覆盖（会走 QMessageBox.warning 后 return）
     monkeypatch.setattr(tools, "resolve_tool", lambda *a, **k: None)
@@ -139,25 +142,38 @@ def test_all_private_self_calls_are_defined():
     之前 3 处调用它，而全仓没有定义 —— 分集合并的「确认替换」流程必崩。
 
     只查下划线开头的名字：Qt 基类的公开方法（``self.setText`` / ``append`` /
-    ``update`` …）不会以下划线开头，所以几乎没有误报；同模块内的继承链会被解析。
+    ``update`` …）不会以下划线开头；按模块和导入别名解析项目内的父类。
     """
     import ast
 
     root = Path(__file__).resolve().parents[1]
     offenders = []
+    modules = {}
     for path in sorted(root.rglob("*.py")):
         parts = path.relative_to(root).parts
         if parts[0] in ("build", "dist", "tests", "tools", ".venv", "venv", ".local", ".git") or "__pycache__" in parts:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
         classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+        module = ".".join(path.relative_to(root).with_suffix("").parts)
+        imports = {}
+        for stmt in tree.body:
+            if isinstance(stmt, ast.ImportFrom):
+                target = stmt.module or ""
+                if stmt.level:
+                    package = module.split(".")[:-stmt.level]
+                    target = ".".join(package + ([target] if target else []))
+                for alias in stmt.names:
+                    imports[alias.asname or alias.name] = (target, alias.name)
+        modules[module] = (path, classes, imports)
 
-        def members(cls, seen=None):
-            """本类 + 同模块父类里绑定的所有名字。"""
+    for module, (path, classes, _) in modules.items():
+        def members(cls, source, seen=None):
+            """Resolve only local definitions and their explicitly imported bases."""
             seen = seen or set()
-            if cls.name in seen:
+            if (source, cls.name) in seen:
                 return set()
-            seen.add(cls.name)
+            seen.add((source, cls.name))
             out = set()
             for stmt in cls.body:
                 if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -171,12 +187,18 @@ def test_all_private_self_calls_are_defined():
                         and sub.value.id == "self" and isinstance(sub.ctx, ast.Store)):
                     out.add(sub.attr)
             for base in cls.bases:
-                if isinstance(base, ast.Name) and base.id in classes:
-                    out |= members(classes[base.id], seen)
+                if not isinstance(base, ast.Name):
+                    continue
+                _, local, imports = modules[source]
+                parent, name = (source, base.id)
+                if base.id not in local:
+                    parent, name = imports.get(base.id, (None, None))
+                if parent in modules and name in modules[parent][1]:
+                    out |= members(modules[parent][1][name], parent, seen)
             return out
 
         for cls in classes.values():
-            known = members(cls)
+            known = members(cls, module)
             for sub in ast.walk(cls):
                 if not (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)):
                     continue

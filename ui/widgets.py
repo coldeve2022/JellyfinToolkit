@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import os
 import subprocess
+from collections import deque
 
 from PySide6.QtCore import Qt, Signal, QUrl, QMimeData, QRectF, QTimer
-from PySide6.QtGui import QColor, QDrag, QPainter, QPixmap
+from PySide6.QtGui import QColor, QDrag, QPainter, QPixmap, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
@@ -144,15 +145,23 @@ class FileInputActions(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         row = QHBoxLayout()
-        self.files_button = QPushButton("添加文件…")
+        # setVisible(True) on an unparented button creates a native top-level
+        # window, even if a layout reparents it only a few lines later.
+        self.files_button = QPushButton("添加文件…", self)
         self.files_button.setObjectName("input-files-" + role)
         self.files_button.clicked.connect(self.choose_files)
-        self.files_button.setVisible(files)
+        if not files:
+            self.files_button.hide()
         row.addWidget(self.files_button)
-        self.folders_button = QPushButton("添加文件夹…")
+        self.folders_button = QPushButton("添加文件夹…", self)
+        if files and folders:
+            row.setSpacing(0)
+            self.files_button.setProperty("cssClass", "input-files")
+            self.folders_button.setProperty("cssClass", "input-folders")
         self.folders_button.setObjectName("input-folders-" + role)
         self.folders_button.clicked.connect(self.choose_folder)
-        self.folders_button.setVisible(folders)
+        if not folders:
+            self.folders_button.hide()
         row.addWidget(self.folders_button)
         row.addStretch()
         layout.addLayout(row)
@@ -432,28 +441,79 @@ class DragDropTableWidget(QTableWidget):
 
 
 class LogPanel(QTextEdit):
-    """只读日志面板，自动滚到底部。"""
+    """只在读者位于末尾时跟进。子进程输出和文件名始终按纯文本插入。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setReadOnly(True)
+        self.setAccessibleName("运行日志")
+        self.setToolTip("向上滚动可暂停跟随，回到底部继续。保留最近 5000 行。")
+        self.document().setMaximumBlockCount(5000)
+        self._buffer = deque(maxlen=5000)
+        self._flush_timer = QTimer(self)
+        self._flush_timer.setSingleShot(True)
+        self._flush_timer.setInterval(45)
+        self._flush_timer.timeout.connect(self._drain)
+        self._immediate = 0
+
+    def clear(self):
+        self._buffer.clear()
+        self._immediate = 0
+        self._flush_timer.stop()
+        super().clear()
+
+    def toPlainText(self):
+        self._drain()
+        return super().toPlainText()
+
+    def _drain(self):
+        self._immediate = 0
+        if not self._buffer:
+            return
+        text = "\n".join(self._buffer)
+        self._buffer.clear()
+        self._write(text)
+
+    def _write(self, text, token=None):
+        if token:
+            self._drain()
+        sb = self.verticalScrollBar()
+        old = sb.value()
+        follow = old >= sb.maximum() - 1 and not self.textCursor().hasSelection()
+        cursor = QTextCursor(self.document())
+        cursor.movePosition(QTextCursor.End)
+        style = QTextCharFormat()
+        if token:
+            style.setForeground(QColor(theme.color(token)))
+        cursor.beginEditBlock()
+        if not self.document().isEmpty():
+            cursor.insertBlock()
+        cursor.insertText(str(text), style)
+        cursor.endEditBlock()
+        sb.setValue(sb.maximum() if follow else old)
 
     def log(self, text: str) -> None:
-        self.append(text)
-        sb = self.verticalScrollBar()
-        sb.setValue(sb.maximum())
+        # Feedback for a normal click stays synchronous. A burst of console
+        # lines should only trigger one expensive text layout per frame batch.
+        if not self._flush_timer.isActive():
+            self._flush_timer.start()
+        if self._immediate < 6 and not self._buffer:
+            self._immediate += 1
+            self._write(text)
+        else:
+            self._buffer.extend(line[-4096:] for line in str(text).split("\n")[-5000:])
 
     def log_info(self, text: str) -> None:
-        self.log(f'<span style="color:{theme.color("text_secondary")};">{text}</span>')
+        self._write(text, "text_secondary")
 
     def log_success(self, text: str) -> None:
-        self.log(f'<span style="color:{theme.color("success")};">{text}</span>')
+        self._write(text, "success")
 
     def log_warning(self, text: str) -> None:
-        self.log(f'<span style="color:{theme.color("warning")};">{text}</span>')
+        self._write(text, "warning")
 
     def log_error(self, text: str) -> None:
-        self.log(f'<span style="color:{theme.color("danger")};">{text}</span>')
+        self._write(text, "danger")
 
 
 # ───────────────── 提示卡片 ─────────────────
@@ -465,8 +525,7 @@ class InfoCard(QLabel):
     def __init__(self, text: str, parent=None):
         super().__init__(text, parent)
         self.setWordWrap(True)
-        self.setAlignment(Qt.AlignCenter)
-        self.setMinimumHeight(60)
+        self.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.setProperty("cssClass", "info-card")
 
 
@@ -532,6 +591,8 @@ class HBarChart(QWidget):
         lay.addWidget(lbl)
         bar = QProgressBar()
         bar.setRange(0, 100)
+        bar.setTextVisible(False)
+        bar.setAccessibleName(label)
         bar.setValue(0)
         m = maxv or 1
         bar.setValue(int(value / m * 100))
@@ -569,7 +630,7 @@ class TableBarDelegate(QStyledItemDelegate):
             ratio = max(0.0, min(1.0, float(value) / 100.0))
             w = int(option.rect.width() * ratio)
             rc = QRectF(option.rect.left(), option.rect.top() + 2, w, option.rect.height() - 4)
-            painter.fillRect(rc, QColor(theme.color("accent")))
+            painter.fillRect(rc, QColor(theme.color("progress")))
             # 文字
             text = index.data(Qt.DisplayRole)
             painter.setPen(QColor(theme.color("text_primary")))
@@ -860,6 +921,9 @@ class ScrollableListDialog(QDialog):
         buttons.button(QDialogButtonBox.Ok).setText(ok_text)
         buttons.button(QDialogButtonBox.Ok).setProperty('cssClass', 'accent')
         buttons.button(QDialogButtonBox.Cancel).setText(cancel_text)
+        buttons.button(QDialogButtonBox.Ok).setAutoDefault(False)
+        buttons.button(QDialogButtonBox.Cancel).setDefault(True)
+        buttons.button(QDialogButtonBox.Cancel).setFocus()
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -901,6 +965,7 @@ class MultiPickDialog(QDialog):
         self.list = QListWidget()
         self.list.setSelectionMode(QListWidget.NoSelection)
         self.list.setFixedHeight(300)
+        self.list.itemChanged.connect(self._remember)
         layout.addWidget(self.list)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -926,7 +991,6 @@ class MultiPickDialog(QDialog):
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked if value in self._chosen else Qt.Unchecked)
             self.list.addItem(item)
-        self.list.itemChanged.connect(self._remember)
 
     def _remember(self, item):
         if item.checkState() == Qt.Checked:

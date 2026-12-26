@@ -90,6 +90,9 @@ def test_body_embeds_update_and_install_steps():
     # 安装步骤与数据位置仍然要有
     assert "## 安装" in body and "JellyfinToolkit.exe" in body
     assert "## 系统要求" in body and "## 数据位置" in body
+    assert "资料库管理器" in body and "profile.json" in body
+    assert "portable.txt" not in body and "%APPDATA%" not in body
+    assert "ffprobe" in body and "标准包不附带" in body
     assert "https://example.invalid/repo/blob/main/CHANGELOG.md" in body
 
 

@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
 from utils.merge import MergePlan, build_merge_plan, scan_files
+from utils.video_preflight import ManualPreview, direct_files, local_input
 
 
 def _creationflags() -> int:
@@ -26,6 +28,7 @@ class ScanMergeWorker(QThread):
     log = Signal(str)
     progress = Signal(int)
     plan_ready = Signal(object)  # MergePlan
+    manual_required = Signal(str)
     error = Signal(str)
     finished = Signal()
 
@@ -36,19 +39,29 @@ class ScanMergeWorker(QThread):
         self._ffprobe = ffprobe or ""
         self._options = dict(options or {})
         self._stopped = False
+        self.automatic = False
 
     def stop(self) -> None:
         self._stopped = True
 
     def run(self) -> None:
         try:
-            self.log.emit("正在扫描目录…")
+            if self.automatic:
+                direct_files(self._roots, 8)
+                if (not local_input(self._ffprobe)
+                        or Path(self._ffprobe).name.lower() not in {"ffprobe", "ffprobe.exe"}):
+                    raise ManualPreview("请在设置中确认本地 ffprobe 后手动扫描。")
+            else:
+                self.log.emit("正在扫描目录…")
             files = scan_files(
                 self._roots,
                 exclude_keywords=self._options.get("exclude_path_keywords"),
+                should_stop=lambda: self._stopped,
             )
             if self._stopped:
                 return
+            if self.automatic and len(files) != len(self._roots):
+                raise ManualPreview("部分文件被排除，需手动扫描核对。")
             self.log.emit(f"发现 {len(files)} 个视频文件，正在探测参数…")
             plan: MergePlan = build_merge_plan(
                 files,
@@ -57,10 +70,13 @@ class ScanMergeWorker(QThread):
                 self._options,
                 progress=self.progress.emit,
                 should_stop=lambda: self._stopped,
+                automatic=self.automatic,
             )
             if self._stopped:
                 return
             self.plan_ready.emit(plan)
+        except ManualPreview as exc:
+            self.manual_required.emit(str(exc))
         except Exception as e:  # noqa: BLE001
             self.error.emit(f"扫描失败: {e}")
         finally:
@@ -73,6 +89,7 @@ class MergeWorker(QThread):
     log = Signal(str)
     progress = Signal(int)
     group_done = Signal(str, bool, str)  # 番号, 是否成功, 输出路径/错误
+    task_status = Signal(object)
     finished = Signal()
 
     def __init__(self, tasks, ffmpeg="", options=None, ffprobe="", parent=None):
@@ -95,25 +112,35 @@ class MergeWorker(QThread):
                 pass
 
     def run(self) -> None:
-        if not self._ffmpeg:
-            self.log.emit("❌ 未找到 ffmpeg，无法合并")
-            self.finished.emit()
-            return
+        from utils.task_progress import BatchProgress
+
+        self.stats = {"fail": 0}
         try:
+            if not self._ffmpeg:
+                raise RuntimeError("未找到 ffmpeg，无法合并")
             total = len(self._tasks)
+            batch = BatchProgress(total, "合并分集", self.task_status.emit)
             done = 0
             for group in self._tasks:
                 if self._stopped:
                     return
+                batch.start(str(group.number))
                 self.progress.emit(int(done / total * 100) if total else 0)
                 ok, msg = self._merge_group(group)
                 self.group_done.emit(group.number, ok, msg)
+                if not ok and self._stopped:
+                    return
+                batch.finish(ok)
                 if ok:
                     self.log.emit(f"✅ 合并完成 {group.number} → {msg}")
                 else:
+                    self.stats["fail"] += 1
                     self.log.emit(f"❌ 合并失败 {group.number}: {msg}")
                 done += 1
             self.progress.emit(100 if total else 0)
+        except Exception as exc:
+            self.stats["error"] = str(exc) or type(exc).__name__
+            self.log.emit(f"❌ 合并任务中止：{self.stats['error']}")
         finally:
             self.finished.emit()
 

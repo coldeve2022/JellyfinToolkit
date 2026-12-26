@@ -68,11 +68,14 @@ def score_items(items, log=print, cfg=None):
     return result
 
 
-def find_missing_subtitles(paths, subtitle_extensions, output_dir=""):
-    from utils.subtitle_clean import find_subtitles
+def find_missing_subtitles(paths, subtitle_extensions, output_dir="", should_stop=None):
+    from utils.subtitle_clean import SubtitleIndex, find_subtitles
 
     formats = [str(e).lstrip(".") for e in (subtitle_extensions or [".srt"])]
-    return [p for p in paths if not find_subtitles(p, formats, output_dir or None)]
+    # Reuse the directory index for this audit only. Never treat a read
+    # failure as permission to generate subtitles next to the source.
+    index = SubtitleIndex(should_stop, strict=True)
+    return [p for p in paths if not find_subtitles(p, formats, output_dir or None, index=index)]
 
 
 def fix_nfo_directory(directory, log=print, should_stop=None):
@@ -113,16 +116,20 @@ def repair_report(paths, log=print, ffmpeg="", ffprobe="", should_stop=None):
 
     if not ffprobe:
         raise ValueError("视频体检需要有效的 ffprobe")
-    result = {"corrupted": [], "incompatible": []}
+    result = {"corrupted": [], "incompatible": [], "probe_failed": []}
     for path in paths:
         if should_stop and should_stop():
             break
         info = analyze_video(path, ffprobe=ffprobe)
-        if info.get("is_corrupted"):
+        if info.get("probe_failed"):
+            result["probe_failed"].append(path)
+            log(f"无法检测 {path}：{info.get('error') or '探测失败'}")
+        elif info.get("is_corrupted"):
             result["corrupted"].append(path)
         elif not info.get("is_compatible"):
             result["incompatible"].append(path)
-    log(f"视频体检完成：{len(result['corrupted'])} 个损坏，{len(result['incompatible'])} 个不兼容")
+    log(f"视频体检结果：{len(result['corrupted'])} 个损坏，{len(result['incompatible'])} 个不兼容，"
+        f"{len(result['probe_failed'])} 个无法检测")
     return result
 
 
@@ -214,7 +221,8 @@ def _prepare_actions(cfg, opts, paths, items, scoring, merge_plan, stopped):
                 }
             )
     if "nfo_fix" in selected:
-        for row in preview_nfo_fixes(opts.get("nfo_dirs") or [], stopped):
+        for row in preview_nfo_fixes(opts.get("nfo_dirs") or [], stopped,
+                                    subtitle_exts=cfg.subtitle_extensions):
             if row["status"] != "ready":
                 raise ValueError(f"NFO目标冲突：{row['target']}")
             actions.append(
@@ -269,12 +277,15 @@ def _execute_plan(cfg, opts, plan, report, ffmpeg, ffprobe, stopped, log, progre
     rows = []
     report["operations"] = rows
     report["status"] = "succeeded"
+    clean_actions = [a for a in plan["actions"] if a["kind"] == "jellyfin_clean"]
     for action in plan["actions"]:
         if stopped():
             report["status"] = "cancelled"
             break
         kind = action["kind"]
         if kind not in selected:
+            continue
+        if kind == "jellyfin_clean" and action is not clean_actions[0]:
             continue
         for path, expected in action["file_identities"].items():
             if expected is None or file_identity(path, stopped) != expected:
@@ -327,11 +338,35 @@ def _execute_plan(cfg, opts, plan, report, ffmpeg, ffprobe, stopped, log, progre
         elif kind == "nfo_fix":
             detail = execute_nfo_fixes([action["entry"]], should_stop=stopped, log=log)
             ok = detail["fail"] == 0 and not detail["cancelled"]
-        else:
+        elif kind == "jellyfin_clean":
+            # One user confirmation must produce one complete, recoverable
+            # backup. Keep a separate verified outcome for every reviewed row.
             detail = clean_jellyfin(
-                cfg.jellyfin_server, cfg.jellyfin_api_key, False, log, stopped, [action["entry"]]
+                cfg.jellyfin_server, cfg.jellyfin_api_key, False, log, stopped,
+                [entry["entry"] for entry in clean_actions],
             )
-            ok = not detail["error"] and not detail["cancelled"]
+            outcomes = detail.pop("outcomes")
+            if len(clean_actions) != len(outcomes):
+                raise ValueError("标签清理回读数量与审核清单不一致，请核对备份。")
+            for entry, outcome in zip(clean_actions, outcomes):
+                if outcome == "planned":
+                    continue
+                rows.append({
+                    "id": entry["id"], "kind": kind,
+                    "path": entry["entry"].get("path", ""),
+                    "state": "succeeded" if outcome == "applied" else "failed",
+                    "detail": {"backup": detail["backup"], "status": outcome},
+                })
+            write_json_atomic(_data_dir() / "operation_results" / f"{plan['id']}.json", rows)
+            if detail["cancelled"] or detail["error"] or detail["cleaned"] != len(clean_actions):
+                report.update(status="cancelled" if detail["cancelled"] else "failed",
+                              error=detail["error"] or "清洗未完成，请核对备份。")
+                break
+            if progress:
+                progress(int(len(rows) / len(plan["actions"]) * 100))
+            continue
+        else:
+            raise ValueError("未识别的操作，已停止执行")
         rows.append(
             {
                 "id": action["id"],
@@ -436,7 +471,7 @@ def run_orchestrator(cfg, options=None, log=print, progress=None, should_stop=No
             "resolved_user_id": scoring.get("resolved_user_id", ""),
             "resolved_source_identity": scoring.get("resolved_source_identity", ""),
         }
-        missing = find_missing_subtitles(paths, cfg.subtitle_extensions, cfg.whisper_output_dir)
+        missing = find_missing_subtitles(paths, cfg.subtitle_extensions, cfg.whisper_output_dir, stopped)
         report["stages"]["subtitles"] = {"missing": len(missing), "items": missing}
         report["stages"]["repair_report"] = (
             repair_report(paths, log, ffmpeg, ffprobe, stopped)

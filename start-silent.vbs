@@ -39,8 +39,8 @@ If pythonw = "" Then
     WScript.Quit 1
 End If
 
-cmd = """" & pythonw & """ """ & base & "\main.py"""
-shell.Run cmd, 0, False
+cmd = """" & pythonw & """ """ & base & "\main.pyw"""
+shell.Run cmd, 1, False
 
 ' ---------------------------------------------------------------
 Function FindPythonW(baseDir)

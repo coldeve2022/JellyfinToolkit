@@ -11,17 +11,38 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
-    QCheckBox,
     QProgressBar,
     QTextEdit,
     QMessageBox,
     QFileDialog,
+    QStackedWidget,
+    QScrollArea,
+    QFrame,
 )
 
 from config import ToolkitConfig
-from ui.widgets import LogPanel
+from ui.widgets import LogPanel, ScrollableListDialog
+from ui.glass import GlassTabWidget, GlassTabs
+from ui.forms import Section, check
+from ui.workflow import ActionBar, ActionMenu, PageHeader
 from workers.automation import AutomationWorker
 from ui.services import accept_snapshot, state_context
+
+
+def _describe_action(action):
+    kind = action.get("kind")
+    entry = action.get("entry") or {}
+    if kind == "jellyfin_clean":
+        name = entry.get("name") or entry.get("item_id") or "未知条目"
+        tags = "、".join(map(str, entry.get("removed") or []))
+        location = entry.get("path") or entry.get("item_id")
+        return f"清理标签 · {name} · {location} · 移除 {tags}"
+    if kind == "merge":
+        return "合并分集 · " + " + ".join(action.get("inputs", [])) + " → " + str(action.get("target"))
+    title = {"dedup": "隔离重复版本", "delete": "隔离低分作品", "replace": "替换版本",
+             "nfo_fix": "修复 NFO"}.get(kind, kind or "未识别操作")
+    parts = [title, action.get("path"), action.get("target"), action.get("reason")]
+    return " · ".join(str(part) for part in parts if part)
 
 
 class AutomationPage(QWidget):
@@ -32,88 +53,131 @@ class AutomationPage(QWidget):
         self.cfg = cfg
         self._worker: AutomationWorker | None = None
         self._failed = False
+        self._cancelled = False
         self._preview_plan = None
+        self._review_inputs = {}
+        self._revision = 0
         self._setup_ui()
         events.config_changed.connect(self._invalidate_preview)
+        events.media_changed.connect(self._invalidate_preview)
+        events.subtitles_changed.connect(self._invalidate_preview)
+        events.labels_changed.connect(self._invalidate_preview)
 
     def _setup_ui(self) -> None:
-        root = QVBoxLayout(self)
-        root.setContentsMargins(20, 20, 20, 20)
-        root.setSpacing(12)
+        from ui.intake import IntakePage
 
-        title = QLabel("自动化工作台")
-        title.setProperty("cssClass", "page-title")
-        root.addWidget(title)
+        shell = QVBoxLayout(self)
+        shell.setContentsMargins(14, 8, 14, 8)
+        shell.setSpacing(5)
 
-        hint = QLabel(
-            "默认执行全库只读审计：采集、评分、字幕/去重报告、分集合并计划。\n"
-            "勾选下方写操作后，会按顺序执行对应自动化动作。"
-        )
-        hint.setProperty("cssClass", "subtitle")
-        root.addWidget(hint)
+        self.btn_load_template = QPushButton("载入模板…")
+        self.btn_load_template.clicked.connect(lambda: self._load_workflow())
+        self.btn_save_template = QPushButton("保存模板…")
+        self.btn_save_template.clicked.connect(lambda: self._save_workflow())
+        self.templates = ActionMenu("模板", (self.btn_load_template, self.btn_save_template))
+        self.sections = GlassTabs()
+        self.sections.setAccessibleName("工作方式")
+        self.sections.addTab("全库审计")
+        self.sections.addTab("新片入库")
+        self.sections.setFixedWidth(234)
+        shell.addWidget(PageHeader("自动化工作台", actions=(self.sections, self.templates)))
+        self.modes = QStackedWidget()
+        shell.addWidget(self.modes, 1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        audit = QWidget()
+        scroll.setWidget(audit)
+        self.modes.addWidget(scroll)
+        self.intake = IntakePage(self.cfg, self)
+        self.modes.addWidget(self.intake)
+        root = QVBoxLayout(audit)
+        root.setContentsMargins(0, 2, 4, 0)
+        root.setSpacing(8)
 
-        self.cb_scan_video = QCheckBox("逐文件检查损坏/不兼容（较慢）")
-        self.cb_pixelation_scan = QCheckBox("画面像素化检查（复用有效缓存）")
-        self.cb_release_lookup = QCheckBox("检索已人工确认有码的作品版本（联网）")
-        self.cb_check_old = QCheckBox("检查旧合并是否损坏")
-        self.cb_merge = QCheckBox("合并 ready 分集")
-        self.cb_dedup = QCheckBox("重复版本建议删除者 → 可恢复隔离区")
-        self.cb_delete = QCheckBox("低分未看作品 → 可恢复隔离区")
-        self.cb_jellyfin = QCheckBox("清洗 Jellyfin 脏标签")
-        for cb in (
-            self.cb_scan_video,
-            self.cb_pixelation_scan,
-            self.cb_release_lookup,
-            self.cb_check_old,
-            self.cb_merge,
-            self.cb_dedup,
-            self.cb_delete,
-            self.cb_jellyfin,
+        self.cb_scan_video = check("逐文件检查损坏/不兼容（较慢）")
+        self.cb_pixelation_scan = check("画面像素化检查（复用有效缓存）")
+        self.cb_release_lookup = check("查询已确认需替换的版本（联网）")
+        self.cb_check_old = check("检查旧合并是否损坏")
+        self.cb_merge = check("合并已通过检查的分集")
+        self.cb_dedup = check("将重复版本移入隔离区")
+        self.cb_delete = check("将低分未看作品移入隔离区")
+        self.cb_jellyfin = check("清洗 Jellyfin 脏标签")
+        groups = QHBoxLayout()
+        for label, checks in (
+            ("附加检查", (self.cb_scan_video, self.cb_pixelation_scan,
+                         self.cb_release_lookup, self.cb_check_old)),
+            ("执行时会修改数据", (self.cb_merge, self.cb_dedup, self.cb_delete, self.cb_jellyfin)),
         ):
-            root.addWidget(cb)
-            cb.toggled.connect(self._invalidate_preview)
+            box = Section(label)
+            for cb in checks:
+                box.add(cb)
+                cb.toggled.connect(self._invalidate_preview)
+            groups.addWidget(box, 1)
+        root.addLayout(groups)
 
-        buttons = QHBoxLayout()
         self.btn_audit = QPushButton("只读审计")
         self.btn_audit.setProperty("cssClass", "accent")
         self.btn_audit.clicked.connect(lambda: self._start(False))
-        buttons.addWidget(self.btn_audit)
-        self.btn_run = QPushButton("执行自动化")
+        self.btn_run = QPushButton("审阅并执行…")
         self.btn_run.setProperty("cssClass", "danger")
         self.btn_run.clicked.connect(lambda: self._start(True))
         self.btn_run.setEnabled(False)
-        buttons.addWidget(self.btn_run)
         self.btn_stop = QPushButton("停止")
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self._stop)
-        buttons.addWidget(self.btn_stop)
-        buttons.addStretch()
-        root.addLayout(buttons)
-        templates = QHBoxLayout()
-        save = QPushButton("保存工作流模板…")
-        save.clicked.connect(lambda: self._save_workflow())
-        templates.addWidget(save)
-        load = QPushButton("载入工作流模板…")
-        load.clicked.connect(lambda: self._load_workflow())
-        templates.addWidget(load)
-        templates.addStretch()
-        root.addLayout(templates)
 
         self.progress = QProgressBar()
         self.progress.setValue(0)
         self._failed = False
-        root.addWidget(self.progress)
 
         self.log_panel = LogPanel()
-        self.log_panel.setMaximumHeight(220)
-        root.addWidget(self.log_panel)
-
-        report_label = QLabel("执行报告:")
-        root.addWidget(report_label)
+        self.output_tabs = GlassTabWidget()
         self.report_box = QTextEdit()
         self.report_box.setReadOnly(True)
-        self.report_box.setPlaceholderText("完成后这里显示 JSON 报告")
-        root.addWidget(self.report_box, 1)
+        self.report_box.setPlaceholderText("审计结束后显示各阶段统计和待确认的文件清单。")
+        self.output_tabs.addTab(self.report_box, "报告与计划")
+        self.output_tabs.addTab(self.log_panel, "运行日志")
+        root.addWidget(self.output_tabs, 1)
+        self.followups = QWidget()
+        row = QHBoxLayout(self.followups)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(QLabel("加入处理清单"), 1)
+        self.destinations = {}
+        for name in ("批量生成字幕", "视频修复转码"):
+            button = QPushButton()
+            button.setToolTip("把审计结果追加到目标清单，不会自动开始处理")
+            button.clicked.connect(lambda _, target=name: self._send_results(target))
+            self.destinations[name] = button
+            row.addWidget(button)
+        self.followups.hide()
+        root.addWidget(self.followups)
+        self.output_tabs.currentChanged.connect(self._show_followups)
+        self.next_action = QLabel("选择需要的步骤后，先做只读审计。")
+        self.next_action.setProperty("cssClass", "subtitle")
+        self._action_footer = ActionBar(self.btn_audit, secondary=(self.btn_run,),
+                                        running=(self.btn_stop,), progress=self.progress)
+        self._action_footer.set_leading(self.next_action)
+        self.btn_run.hide()
+        shell.addWidget(self._action_footer)
+        self.sections.currentChanged.connect(self._mode)
+
+    def _mode(self, index):
+        self.modes.setCurrentIndex(index)
+        self.templates.setVisible(index == 0)
+        self._action_footer.setVisible(index == 0)
+        bar = getattr(self.window(), "scope_bar", None)
+        if bar is not None and self.isVisible():
+            bar.set_context(index == 0)
+
+    def receive_intake(self, paths):
+        if self.intake.running or busy(self):
+            return False
+        self.sections.setCurrentIndex(1)
+        if not paths:
+            return True
+        self.intake.direct.setChecked(False)
+        return self.intake.receive(paths)
 
     def _options(self, apply_all: bool) -> dict:
         return {
@@ -142,9 +206,44 @@ class AutomationPage(QWidget):
         }
 
     def _invalidate_preview(self, *args):
+        self._revision += 1
+        self._review_inputs.clear()
+        self.followups.hide()
+        if self._preview_plan:
+            self.report_box.setPlainText("之前的计划已失效，请按当前选项重新执行只读审计。")
         self._preview_plan = None
         if hasattr(self, "btn_run"):
             self.btn_run.setEnabled(False)
+            self.btn_run.hide()
+            self.next_action.setText("步骤或范围已更改，请重新审计。")
+
+    def _show_followups(self, *_):
+        self.followups.setVisible(bool(self._review_inputs) and self.output_tabs.currentIndex() == 0)
+
+    def _offer_results(self, stages):
+        health = stages.get("repair_report") or {}
+        inputs = {
+            "批量生成字幕": (stages.get("subtitles") or {}).get("items", []),
+            "视频修复转码": [*health.get("corrupted", []), *health.get("incompatible", [])],
+        }
+        for name, paths in inputs.items():
+            # Failed probes are deliberately left out of repair candidates.
+            valid = tuple(dict.fromkeys(path for path in paths if isinstance(path, str) and path))
+            button = self.destinations[name]
+            button.setVisible(bool(valid))
+            if valid:
+                self._review_inputs[name] = valid
+                button.setText(f"{name}  ·  {len(valid)} 项")
+        self._show_followups()
+
+    def _send_results(self, name):
+        paths = self._review_inputs.get(name)
+        if not paths or busy(self) or not self._preview_plan:
+            self.next_action.setText("请等审计完成后再转交有效结果。")
+            return
+        send = getattr(self.window(), "open_queue", None)
+        if callable(send):
+            send(name, paths)
 
     def _start(self, apply_all: bool) -> None:
         if busy(self, mutating=apply_all):
@@ -163,43 +262,43 @@ class AutomationPage(QWidget):
             if not actions:
                 QMessageBox.information(self, "没有操作", "本次计划没有可执行的写入动作。")
                 return
-            detail = "\n".join(
-                str(action.get("kind"))
-                + " | "
-                + str(action.get("path") or action.get("target"))
-                + " | "
-                + str(action.get("reason", ""))
-                for action in actions
-            )
-            answer = QMessageBox.question(
-                self,
-                "二次确认",
-                "确认执行刚才审阅的同一计划：\n" + detail,
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if answer != QMessageBox.Yes:
+            plan = self._preview_plan
+            lines = [_describe_action(action) for action in actions]
+            if not ScrollableListDialog.ask(
+                    self, title="二次确认", headline=f"执行已审阅的 {len(actions)} 项操作",
+                    lines=lines, ok_text="确认执行"):
                 return
+            if plan is not self._preview_plan or busy(self, mutating=True):
+                return
+        options = self._options(apply_all)
+        # A failed rescan, rejected worker or cancelled execution cannot revive an old approval.
+        self._invalidate_preview()
         self.btn_audit.setEnabled(False)
         self.btn_run.setEnabled(False)
         self.btn_stop.setEnabled(True)
         self.progress.setValue(0)
         self._failed = False
+        self._cancelled = False
         self.log_panel.clear()
         self.report_box.clear()
+        self.output_tabs.setCurrentWidget(self.log_panel)
 
-        self._worker = AutomationWorker(self.cfg, self._options(apply_all))
+        self.next_action.setText("正在执行已确认的计划…" if apply_all else "正在审计当前范围…")
+        self._worker = AutomationWorker(self.cfg, options)
+        self._worker.audit_revision = self._revision
         self._worker.log.connect(self.log_panel.log)
         self._worker.progress.connect(self.progress.setValue)
         self._worker.report_ready.connect(self._on_report)
         self._worker.error.connect(self._on_error)
         self._worker.finished.connect(self._on_finished)
-        start_task(
+        if not start_task(
             self,
             self._worker,
             "执行已审核自动化计划" if apply_all else "全库只读审计",
             mutating=apply_all,
-        )
+        ):
+            self._on_error("任务未启动，请在任务中心查看当前操作。")
+            self._on_finished()
 
     def _stop(self) -> None:
         if self._worker and self._worker.isRunning():
@@ -207,54 +306,119 @@ class AutomationPage(QWidget):
             self.log_panel.log_warning("已请求停止，等待当前阶段结束。")
 
     def _on_report(self, report: dict) -> None:
+        self._review_inputs.clear()
+        self.followups.hide()
+        if report.get("status") == "planned" and getattr(
+            self.sender(), "audit_revision", self._revision
+        ) != self._revision:
+            self._on_error("审计期间输入、配置或反馈已变化，请重新审计。")
+            return
         previous_context = state_context(self.cfg)
         score = report.get("stages", {}).get("score")
-        if isinstance(score, dict):
+        if report.get("status") == "planned" and isinstance(score, dict):
             if not accept_snapshot(self, score):
                 report = dict(report, status="failed", error=score.get("error", "库结果已失效"))
         changed_context = previous_context != state_context(self.cfg)
-        self._failed = report.get("status") == "failed" or bool(report.get("error"))
+        self._cancelled = report.get("status") == "cancelled"
+        self._failed = not self._cancelled and (
+            report.get("status") == "failed" or bool(report.get("error")))
         self._preview_plan = (
             report.get("plan")
-            if report.get("status") == "planned" and not changed_context
+            if report.get("status") == "planned" and not changed_context and not self._failed
             else None
         )
-        rows = [
-            "状态：" + str(report.get("status", "完成")),
-            "摘要：" + str(report.get("summary", "")),
-        ]
-        for action in (report.get("plan") or {}).get("actions", []):
-            rows.append(
-                str(action.get("kind"))
-                + " | "
-                + str(action.get("path") or action.get("target"))
-                + " | "
-                + str(action.get("reason", ""))
-            )
+        status = report.get("status")
+        if status not in ("planned", "succeeded", "failed", "cancelled"):
+            self._on_error("未收到完整的执行报告，请核对处理结果。")
+            return
+        if self._failed and self._worker:
+            self._worker.stats = {"status": "failed", "error": report.get("error") or "未能应用执行报告"}
+        rows = [{"planned": "审计完成", "succeeded": "执行完成", "cancelled": "已取消",
+                 "failed": "执行失败"}.get(status, "未确认完成")]
+        stages = report.get("stages", {})
+        for stage, title, columns in (
+            ("collect", "采集", {"items": "条目", "paths": "路径", "remote_items": "仅远程"}),
+            ("subtitles", "字幕", {"missing": "缺失"}),
+            ("dedup_report", "重复", {"groups": "分组", "candidates": "候选"}),
+            ("merge_plan", "合并", {"ready": "可合并", "needs_review": "待审阅", "conflict": "冲突"}),
+            ("repair_report", "视频", {"corrupted": "损坏", "incompatible": "不兼容",
+                                       "probe_failed": "无法检测"}),
+        ):
+            data = stages.get(stage) or {}
+            details = []
+            for key, label in columns.items():
+                if key in data:
+                    value = data[key]
+                    details.append(f"{label} {len(value) if isinstance(value, list) else value}")
+            if details:
+                rows.append(title + "    " + " · ".join(details))
+        rows.extend(str(warning) for warning in report.get("warnings", []))
+        if self._preview_plan and not self._preview_plan.get("actions"):
+            rows.append("本次没有可执行的写入操作。")
+        actions = (report.get("plan") or {}).get("actions", [])
+        if self._preview_plan:
+            rows.extend(_describe_action(action) for action in actions)
+        elif "operations" in report:
+            results = {row["id"]: row for row in report["operations"]}
+            applied = sum(r["state"] == "succeeded" for r in results.values())
+            failed = sum(r["state"] == "failed" for r in results.values())
+            protected = sum(r["state"] == "protected" for r in results.values())
+            rows.insert(1, f"成功 {applied} · 失败 {failed} · 受保护跳过 {protected} · "
+                           f"未完成 {len(actions) - applied - failed - protected}")
+            labels = {"succeeded": "已执行", "protected": "已保护", "failed": "失败", "cancelled": "已取消"}
+            for action in actions:
+                outcome = results.get(action.get("id"), {})
+                label = labels.get(outcome.get("state"), "未确认执行")
+                rows.append(f"{label} · {_describe_action(action)}")
+                detail = outcome.get("detail")
+                if isinstance(detail, str) and detail and outcome.get("state") != "succeeded":
+                    rows.append(detail)
+            if results:
+                events.media_changed.emit([])
         if report.get("error"):
             rows.append("错误：" + str(report["error"]))
         if changed_context:
             rows.append("已确认实际媒体库/观看用户。旧配置创建的计划已失效，请重新执行只读审计。")
         self.report_box.setPlainText("\n".join(rows))
+        self.output_tabs.setCurrentWidget(self.report_box)
+        if self._preview_plan:
+            self._offer_results(stages)
 
     def _on_error(self, message: str) -> None:
         self._failed = True
+        self._invalidate_preview()
+        if self._worker:
+            self._worker.stats = {"status": "failed", "error": str(message)}
+        if not self.report_box.toPlainText():
+            self.report_box.setPlainText("未完成 · " + str(message))
         self.log_panel.log_error(f"自动化失败：{message}")
 
     def _on_finished(self) -> None:
+        if self._failed or self._cancelled or getattr(self._worker, "_stopped", False):
+            self._invalidate_preview()
         self.btn_audit.setEnabled(True)
-        self.btn_run.setEnabled(bool(self._preview_plan))
+        count = len((self._preview_plan or {}).get("actions", []))
+        self.btn_run.setEnabled(bool(count))
+        self.btn_run.setVisible(bool(count))
+        self.next_action.setText(
+            "任务失败，请查看报告与日志。" if self._failed else
+            "已取消，执行前需重新审计。" if self._cancelled or getattr(self._worker, "_stopped", False) else
+            f"共 {count} 项待确认，请先核对报告。" if count else
+            "审计结束，无待执行项。" if self._preview_plan else "请查看报告并核对结果。"
+        )
         self.btn_stop.setEnabled(False)
         if self._failed:
             self.progress.setValue(0)
             self.log_panel.log_error("自动化失败，请查看执行报告和失败步骤。")
-        elif self._worker and getattr(self._worker, "_stopped", False):
+        elif self._cancelled or getattr(self._worker, "_stopped", False):
+            self.progress.setValue(0)
             self.log_panel.log_warning("自动化已取消。")
         else:
             self.progress.setValue(100)
             self.log_panel.log_success("自动化已完成。")
 
     def shutdown(self) -> None:
+        stop_page(self.intake)
         stop_page(self)
 
     def _save_workflow(self, path=None):
@@ -277,6 +441,8 @@ class AutomationPage(QWidget):
                 json.dumps({"version": 1, "steps": flags}, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+            self.log_panel.log_success("已保存模板 · " + Path(path).name)
+            self.output_tabs.setCurrentWidget(self.log_panel)
         except OSError as exc:
             QMessageBox.warning(self, "保存失败", str(exc))
 
@@ -300,7 +466,7 @@ class AutomationPage(QWidget):
                 or any(type(flags.get(name)) is not bool for name in names)
             ):
                 raise ValueError("不支持的工作流模板。")
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             QMessageBox.warning(self, "载入失败", str(exc))
             return
         self._invalidate_preview()
@@ -309,3 +475,4 @@ class AutomationPage(QWidget):
         for name in ("pixelation_scan", "release_lookup"):
             getattr(self, "cb_" + name).setChecked(flags.get(name) is True)
         self.log_panel.log("已载入步骤模板；请先只读审计，审阅本次实际目标。")
+        self.output_tabs.setCurrentWidget(self.log_panel)

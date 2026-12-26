@@ -21,15 +21,19 @@ import subprocess
 import sys
 import tempfile
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 
 # 探测用测试源：尺寸不能太小 —— NVENC 对 <145x49 左右的帧会以
 # "Frame Dimension less than the minimum supported dimension" 拒绝，造成假阴性。
-_PROBE_SRC = "color=c=black:s=320x240:d=0.2"
-_PROBE_FRAMES = "3"
+_PROBE_PIXELS = 320 * 240
+_PROBE_INPUT = ("-f", "rawvideo", "-pix_fmt", "yuv420p", "-video_size", "320x240",
+                "-i", "pipe:0", "-frames:v", "3")
+_HW_SURFACES = {"d3d11va": "d3d11", "d3d12va": "d3d12", "dxva2": "dxva2_vld",
+                "videotoolbox": "videotoolbox_vld"}
 
 # 候选编码器（按「优 → 劣」排列，用于自动挑选）
 ENCODER_CANDIDATES = (
@@ -103,6 +107,12 @@ def find_binary(name: str, extra_dirs: Iterable[Path | str] = ()) -> Optional[st
     for directory in program_dirs():
         candidates.extend(directory / exe for exe in _exe_names(name))
 
+    # PATH can contain disconnected network drives. A configured or bundled
+    # tool wins unconditionally, so resolving it must not touch PATH at all.
+    for candidate in candidates:
+        if _is_executable(candidate):
+            return str(candidate)
+    candidates.clear()
     which = shutil.which(name) or shutil.which(f"{name}.exe")
     if which:
         candidates.append(Path(which))
@@ -158,7 +168,7 @@ def _cache_key(tool: str, kind: str, label: str = "") -> str:
     """
     try:
         st = os.stat(tool)
-        stamp = f"{st.st_size}:{int(st.st_mtime)}"
+        stamp = f"{st.st_size}:{st.st_mtime_ns}"
     except OSError:
         stamp = "missing"
     return f"v{CACHE_VERSION}|{kind}|{tool}|{stamp}|{label}"
@@ -169,7 +179,7 @@ def _cache_read() -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return {}
 
 
@@ -188,17 +198,29 @@ def clear_probe_cache() -> None:
 
 
 # ── 功能探测 ───────────────────────────────────────
-def _compiled_encoders(tool: str) -> set[str]:
-    """编译期编码器列表 —— 仅在 ffmpeg 精简到没有 lavfi 时作兜底。"""
-    code, out = _run([tool, "-hide_banner", "-encoders"], timeout=30)
-    if code != 0:
-        return set()
-    found: set[str] = set()
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and parts[0][:1] in ("V", "A", "S"):
-            found.add(parts[1])
-    return found
+def _probe_output(tool, args, data=None) -> bytes:
+    """Feed three synthetic YUV frames by default, even without the lavfi source."""
+    if data is None:
+        data = (b"\x10" * _PROBE_PIXELS + b"\x80" * (_PROBE_PIXELS // 2)) * 3
+    try:
+        # Windows communicate() can block writing a full stdin pipe before it
+        # even starts the timeout if a bad executable never consumes the input.
+        with tempfile.TemporaryFile() as source:
+            source.write(data)
+            source.seek(0)
+            done = subprocess.run(
+                [tool, "-hide_banner", "-v", "error", "-nostdin", *args],
+                stdin=source, capture_output=True, timeout=15, creationflags=_creationflags(),
+            )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return b""
+    return done.stdout if done.returncode == 0 else b""
+
+
+@lru_cache(maxsize=4)
+def _decode_sample(tool: str, stamp: str) -> bytes:
+    """Raw video does not exercise a hardware decoder. Create an H.264 bitstream."""
+    return _probe_output(tool, [*_PROBE_INPUT, "-c:v", "libx264", "-f", "h264", "pipe:1"])
 
 
 def probe_encoder(tool: str, codec: str, *, use_cache: bool = True) -> bool:
@@ -210,28 +232,15 @@ def probe_encoder(tool: str, codec: str, *, use_cache: bool = True) -> bool:
         return True
     if not tool:
         return False
-    if codec == "libx264":
-        return True          # ffmpeg 官方构建必带（且旧行为如此，保持兼容）
 
     cache = _cache_read() if use_cache else {}
     key = _cache_key(tool, "encoder", codec)
     if key in cache:
         return bool(cache[key])
 
-    cmd = [
-        tool, "-hide_banner", "-loglevel", "error",
-        "-f", "lavfi", "-i", _PROBE_SRC,
-        "-frames:v", _PROBE_FRAMES,
-        "-c:v", codec, "-f", "null", "-",
-    ]
-    code, out = _run(cmd, timeout=90)
-    if code == 0:
-        result = True
-    elif "lavfi" in out.lower() or "unknown input format" in out.lower():
-        # 极简构建没有 lavfi → 真跑必然失败，退回编译期列表，避免把所有硬件编码器误判为不可用
-        result = codec in _compiled_encoders(tool)
-    else:
-        result = False
+    output = _probe_output(tool, [*_PROBE_INPUT, "-c:v", codec,
+                                  "-progress", "pipe:1", "-f", "null", "-"])
+    result = b"frame=3" in output.splitlines()
 
     if use_cache:
         cache[key] = result
@@ -251,34 +260,22 @@ def probe_hwaccel(tool: str, accel: str, *, use_cache: bool = True) -> bool:
     if key in cache:
         return bool(cache[key])
 
-
-
-    cmd = [
-        tool, "-hide_banner", "-loglevel", "error",
-        "-hwaccel", accel,
-        "-f", "lavfi", "-i", _PROBE_SRC,
-        "-frames:v", "1",
-        "-c:v", "libx264", "-f", "null", "-",
-    ]
-    code, out = _run(cmd, timeout=90)
-    if code == 0:
-        result = True
-    elif "lavfi" in out.lower() or "unknown input format" in out.lower():
-        result = accel in _compiled_hwaccels(tool)
-    else:
-        result = False
+    sample = _decode_sample(tool, _cache_key(tool, "h264-sample"))
+    if not sample:
+        return False
+    # Require a frame transferred from a hardware surface. An ignored
+    # -hwaccel option or silent fallback to software cannot pass this check.
+    output = _probe_output(tool, [
+        "-hwaccel", accel, "-hwaccel_output_format", _HW_SURFACES.get(accel, accel),
+        "-f", "h264", "-i", "pipe:0", "-vf", "hwdownload,format=nv12",
+        "-frames:v", "1", "-pix_fmt", "nv12", "-f", "rawvideo", "pipe:1",
+    ], sample)
+    result = len(output) == _PROBE_PIXELS * 3 // 2
 
     if use_cache:
         cache[key] = result
         _cache_write(cache)
     return result
-
-
-def _compiled_hwaccels(tool: str) -> set[str]:
-    code, out = _run([tool, "-hide_banner", "-hwaccels"], timeout=30)
-    if code != 0:
-        return set()
-    return {line.strip() for line in out.splitlines() if line.strip()}
 
 
 def available_encoders(tool: str, *, use_cache: bool = True) -> list[str]:
@@ -293,15 +290,16 @@ def available_hwaccels(tool: str, *, use_cache: bool = True) -> list[str]:
 
 def best_encoder(tool: str) -> str:
     """挑一个本机可用且最合适的编码器；全不可用则退回 libx264。"""
-    for codec in available_encoders(tool):
-        return codec
+    for codec in ENCODER_CANDIDATES:
+        if probe_encoder(tool, codec):
+            return codec
     return "libx264"
 
 
 def best_hwaccel(tool: str) -> str:
     """挑一个本机可用的硬解方式；无可用则 "none"。"""
-    for accel in available_hwaccels(tool):
-        if accel != "none":
+    for accel in HWACCEL_CANDIDATES:
+        if accel != "none" and probe_hwaccel(tool, accel):
             return accel
     return "none"
 
@@ -376,7 +374,7 @@ def resolve_encode_settings(
     if requested in ("", "auto"):
         resolved = best_encoder(ffmpeg) if ffmpeg else "libx264"
         if resolved != "libx264":
-            _log(f"🔍 自动探测到可用硬件编码器: {resolved}")
+            _log(f"🔍 自动探测到可用编码器: {resolved}")
     elif probe_encoder(ffmpeg, requested):
         resolved = requested
     else:
@@ -399,18 +397,27 @@ def resolve_encode_settings(
     return resolved, "none"
 
 
-def probe_hardware(ffmpeg: str) -> dict:
-    """汇总本机实测结果，供启动自检/``--doctor``/设置页展示。"""
-    if not ffmpeg:
-        return {"encoders": [], "hwaccels": [], "recommended_encoder": "",
-                "recommended_hwaccel": "", "note": "未找到 ffmpeg"}
-    encoders = available_encoders(ffmpeg)
-    hwaccels = available_hwaccels(ffmpeg)
+def probe_hardware(ffmpeg: str, *, should_stop=None) -> dict:
+    """Explicit diagnostic only. Stop between probes and never recommend an untested fallback."""
+    encoders, hwaccels = [], []
+    for choices, check, results in (
+        (ENCODER_CANDIDATES, probe_encoder, encoders),
+        (HWACCEL_CANDIDATES, probe_hwaccel, hwaccels),
+    ):
+        for name in choices:
+            if should_stop and should_stop():
+                return {"cancelled": True}
+            if ffmpeg and name != "none" and check(ffmpeg, name):
+                results.append(name)
+    if not encoders:
+        message = "无编码器通过检测，请核对 FFmpeg 可执行文件及其支持的编码格式。" if ffmpeg else "未找到 FFmpeg"
+        return {"encoders": [], "hwaccels": hwaccels, "recommended_encoder": "",
+                "recommended_hwaccel": "", "note": message, "error": message}
     return {
         "encoders": encoders,
         "hwaccels": hwaccels,
-        "recommended_encoder": encoders[0] if encoders else "libx264",
-        "recommended_hwaccel": next((a for a in hwaccels if a != "none"), "none"),
+        "recommended_encoder": encoders[0],
+        "recommended_hwaccel": hwaccels[0] if hwaccels else "none",
         "note": "",
     }
 

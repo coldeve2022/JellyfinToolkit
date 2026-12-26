@@ -15,7 +15,8 @@ def _is_archived_original(path):
     return any(part.casefold() == "_merged_originals" for part in Path(path).parts)
 
 
-def iter_media_files(paths, video_exts=None, exclude_keywords=None, should_stop=None, log=None):
+def iter_media_files(paths, video_exts=None, exclude_keywords=None, should_stop=None, log=None,
+                     *, on_failure=None):
     """Yield unique existing main media files; directory failures are reported.
 
     Exclusions apply to both root inputs and discovered files. A cancellation is
@@ -25,6 +26,7 @@ def iter_media_files(paths, video_exts=None, exclude_keywords=None, should_stop=
 
     stopped = should_stop or (lambda: False)
     note = log or (lambda _message: None)
+    report = on_failure or note
     exclude = [str(k).lower() for k in (exclude_keywords or []) if str(k).strip()]
     seen = set()
 
@@ -61,13 +63,13 @@ def iter_media_files(paths, video_exts=None, exclude_keywords=None, should_stop=
                     yield str(root)
                 continue
             if not root.is_dir():
-                note(f"无法访问媒体路径：{root}")
+                report(f"无法访问媒体路径：{root}")
                 continue
             if any(k in str(root).lower() for k in exclude):
                 continue
 
             def on_error(error):
-                note(f"扫描目录失败：{getattr(error, 'filename', root)}：{error}")
+                report(f"扫描目录失败：{getattr(error, 'filename', root)}：{error}")
 
             for directory, subdirs, names in os.walk(root, onerror=on_error):
                 if stopped():
@@ -95,4 +97,4 @@ def iter_media_files(paths, video_exts=None, exclude_keywords=None, should_stop=
                     if wanted(path):
                         yield str(path)
         except OSError as error:
-            note(f"扫描路径失败：{root}：{error}")
+            report(f"扫描路径失败：{root}：{error}")

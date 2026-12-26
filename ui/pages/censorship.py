@@ -7,6 +7,7 @@ analyzed-frame thumbnails. It never judges file pixels from metadata itself.
 from __future__ import annotations
 
 import os
+import time
 from collections import Counter, deque
 from typing import Optional
 
@@ -35,6 +36,8 @@ from ui.censor_gallery import EvidenceGallery
 from config import ToolkitConfig
 from ui.services import busy, start_task, stop_page
 from ui.widgets import FileInputActions
+from ui.disclosure import Disclosure
+from ui.workflow import ActionMenu, PageHeader
 from utils.review_extra_filter import ExtraFilter
 from ui.censor_scan import CensorScanWorker
 from ui.censor_history import HistoryLoadWorker
@@ -135,7 +138,11 @@ class CensorshipPage(QWidget):
         self._history_offset = 0
         self._history_worker = None
         self._history_loading = False
+        self._history_complete = False
         self._pending_results = deque()
+        self._delivery_gates = {}
+        self._scan_closing = False
+        self._render_context = None
         self._category_counts = Counter()
         self._review_overrides = {}
         self._media_epochs = {}
@@ -151,7 +158,7 @@ class CensorshipPage(QWidget):
         self._evidence_queue_timer.setInterval(100)
         self._evidence_queue_timer.timeout.connect(self._pump_evidence_requests)
         self._render_timer = QTimer(self)
-        self._render_timer.setInterval(60)
+        self._render_timer.setInterval(16)
         self._render_timer.timeout.connect(self._drain_results)
         # 操作反馈的恢复定时器：挂在 self 上，页面销毁时自动失效
         self._flash_timer = QTimer(self)
@@ -160,6 +167,7 @@ class CensorshipPage(QWidget):
         self._flash_timer.timeout.connect(self._restore_progress_title)
         self._results: dict[str, VideoVerdict] = {}
         self._submitted: list[str] = []
+        self._submitted_set = set()
         self._current: Optional[VideoVerdict] = None
         # ── 无码版本检索：结果按番号缓存，同一部片的多份副本共用 ──
         self._release_service = ReleaseService(cfg)
@@ -184,7 +192,8 @@ class CensorshipPage(QWidget):
         self.library_review.start_auto_refresh()
         from ui.review_controls import ReviewMetadataController
         self.metadata_controller = ReviewMetadataController(self)
-        self.metadata_controller.changed.connect(self.sync_status.setText)
+        self.metadata_controller.changed.connect(self._show_sync_status)
+        self._show_sync_status()
         self.metadata_controller.timer.start(1200)
         from ui.services import events
         events.media_changed.connect(self._media_changed)
@@ -198,15 +207,10 @@ class CensorshipPage(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(7)
-        toolbar = QHBoxLayout()
-        title = QLabel('像素化检查')
-        title.setProperty('cssClass', 'page-title')
-        toolbar.addWidget(title)
-        toolbar.addStretch()
-        toolbar.addWidget(FileInputActions(self, self._start_scan))
-        library = QPushButton('从当前媒体库导入')
+        inputs = FileInputActions(self, self._start_scan)
+        library = QPushButton('从库导入')
+        library.setToolTip('从当前媒体库导入')
         library.clicked.connect(self._import_library)
-        toolbar.addWidget(library)
         self.more_button = QPushButton('更多')
         menu = QMenu(self.more_button)
         library_menu = menu.addMenu('Jellyfin 喜欢与播放状态')
@@ -235,12 +239,11 @@ class CensorshipPage(QWidget):
         menu.addAction('补抓当前筛选中缺图的视频', self._refresh_missing_evidence)
         menu.addAction('清空当前列表（保留记录）',self._clear)
         self.more_button.setMenu(menu)
-        toolbar.addWidget(self.more_button)
         self.btn_stop = QPushButton('停止')
         self.btn_stop.setEnabled(False)
+        self.btn_stop.hide()
         self.btn_stop.clicked.connect(self._stop)
-        toolbar.addWidget(self.btn_stop)
-        layout.addLayout(toolbar)
+        layout.addWidget(PageHeader("像素化检查", actions=(inputs, library, self.more_button, self.btn_stop)))
 
         self.progress_title = QLabel('尚未开始 · 添加文件或文件夹')
         self.progress_title.setWordWrap(True)
@@ -249,6 +252,7 @@ class CensorshipPage(QWidget):
         self.scan_progress.setRange(0,100)
         self.scan_progress.setValue(0)
         self.scan_progress.setFixedHeight(16)
+        self.scan_progress.hide()
         layout.addWidget(self.scan_progress)
         self.progress_detail = QLabel('扫描时可滚动表格、筛选和查看已完成证据；分析完成不等于人工确认。')
         self.progress_detail.setWordWrap(True)
@@ -260,7 +264,6 @@ class CensorshipPage(QWidget):
         self.data_status.setWordWrap(True)
         self.data_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.data_status.setProperty('cssClass', 'muted-label')
-        layout.addWidget(self.data_status)
 
         splitter = QSplitter(Qt.Horizontal)
         self.splitter = splitter
@@ -304,8 +307,10 @@ class CensorshipPage(QWidget):
                             ('播放中', 'progress'), ('已播放', 'played'), ('播放未同步', 'unknown')]:
             self.combo_playback.addItem(text, value)
         self.combo_library_sort = QComboBox()
+        self.combo_library_sort.setMinimumContentsLength(5)
+        self.combo_library_sort.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.combo_library_sort.setProperty('taskInteractive', True)
-        self.combo_library_sort.addItem('沿用表格排序', 'normal')
+        self.combo_library_sort.addItem('表格排序', 'normal')
         self.combo_library_sort.addItem('喜欢优先', 'favorite_first')
         self.combo_library_sort.addItem('播放中优先', 'progress_first')
         for control in (self.combo_favorite, self.combo_playback):
@@ -313,6 +318,7 @@ class CensorshipPage(QWidget):
             library_filters.addWidget(control)
         # Jellyfin 的标签和演员：取值可能上百个，用带搜索的多选对话框，
         # 多选之间是「或」，与其它筛选条件取交集。
+        metadata_filters = QHBoxLayout()
         self._selected_tags: set[str] = set()
         self._selected_actors: set[str] = set()
         self.btn_tags = QPushButton('标签')
@@ -320,18 +326,24 @@ class CensorshipPage(QWidget):
         for button, kind in ((self.btn_tags, 'tags'), (self.btn_actors, 'actors')):
             button.setProperty('taskInteractive', True)
             button.clicked.connect(lambda _=False, k=kind, b=button: self._pick_meta(b, k))
-            library_filters.addWidget(button)
+            metadata_filters.addWidget(button)
         # 分辨率 / 时长 / 年份 / 评分 / 分级 / 厂牌 / 导演 / 字幕 / 入库时间
         # 都收在一个对话框里，免得筛选行被按钮撑爆
         self._extra = ExtraFilter()
         self.btn_extra = QPushButton('更多筛选')
         self.btn_extra.setProperty('taskInteractive', True)
         self.btn_extra.clicked.connect(self._open_extra)
-        library_filters.addWidget(self.btn_extra)
+        metadata_filters.addWidget(self.btn_extra)
         self._sync_meta_buttons()
         self.combo_library_sort.currentIndexChanged.connect(self._apply_library_sort)
         library_filters.addWidget(self.combo_library_sort)
-        left_lay.addLayout(library_filters)
+        filters = QWidget()
+        filters_layout = QVBoxLayout(filters)
+        filters_layout.setContentsMargins(0, 0, 0, 0)
+        filters_layout.addLayout(library_filters)
+        filters_layout.addLayout(metadata_filters)
+        self.advanced = Disclosure("观看状态与元数据筛选", filters)
+        self.advanced.setProperty("taskInteractive", True)
         self.search = QLineEdit()
         self.search.setPlaceholderText('搜索文件名、路径、标识、Jellyfin 标签或类型…')
         self.search.setClearButtonEnabled(True)
@@ -341,10 +353,11 @@ class CensorshipPage(QWidget):
         search_row.addWidget(self.search, 1)
         self.btn_clear_filters = QPushButton('清除筛选')
         self.btn_clear_filters.setProperty('taskInteractive', True)
-        self.btn_clear_filters.setToolTip('清除搜索、结论、喜欢和播放条件；保留当前视图与排序，不删除记录')
+        self.btn_clear_filters.setToolTip('清除搜索及所有筛选条件，保留当前视图、排序和记录')
         self.btn_clear_filters.clicked.connect(self._clear_scope_filters)
         search_row.addWidget(self.btn_clear_filters)
         left_lay.addLayout(search_row)
+        left_lay.addWidget(self.advanced)
         self.table = _DropTable(0,len(_COLUMNS))
         self.table.setProperty('taskInteractive',True)
         self.table.setHorizontalHeaderLabels(_COLUMNS)
@@ -382,7 +395,6 @@ class CensorshipPage(QWidget):
             shortcut.setAutoRepeat(False)
             shortcut.activated.connect(callback)
             self._table_shortcuts.append(shortcut)
-        evidence_actions = QHBoxLayout()
         self.btn_refresh_evidence = QPushButton('补抓选中证据图')
         self.btn_refresh_evidence.setToolTip('支持 Ctrl / Shift 多选；只补充参考画面，保留检测结论和人工确认。忙碌时加入队列')
         self.btn_refresh_evidence.clicked.connect(self._refresh_selected_evidence)
@@ -392,9 +404,7 @@ class CensorshipPage(QWidget):
         for button in (self.btn_refresh_evidence, self.btn_deep_selected):
             button.setProperty('taskInteractive', True)
             button.setMinimumHeight(28)
-            evidence_actions.addWidget(button)
-        left_lay.addLayout(evidence_actions)
-        left_lay.addWidget(self.table)
+        left_lay.addWidget(self.table, 1)
         splitter.addWidget(left)
 
         right = QWidget()
@@ -406,24 +416,26 @@ class CensorshipPage(QWidget):
         self.lbl_review_title.setMinimumWidth(0)
         self.lbl_review_title.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
         review_header.addWidget(self.lbl_review_title,1)
-        current_menu = QPushButton('此视频')
-        actions = QMenu(current_menu)
-        actions.addAction('补抓选中证据图', self._refresh_selected_evidence)
-        actions.addAction('深入检查选中项（更多画面）',self._deepen_current)
-        actions.addAction('撤回当前人工标记', self._withdraw_current)
-        actions.addAction('交给 Lada 处理', self._send_lada)
-        current_menu.setMenu(actions)
-        review_header.addWidget(current_menu)
+        withdraw = QPushButton("撤回当前人工标记")
+        withdraw.clicked.connect(self._withdraw_current)
+        restore = QPushButton("交给 Lada 处理")
+        restore.clicked.connect(self._send_lada)
+        self.evidence_menu = ActionMenu("复核操作", [
+            self.btn_refresh_evidence, self.btn_deep_selected, None, withdraw, restore,
+        ])
+        self.evidence_menu.setProperty("taskInteractive", True)
+        review_header.addWidget(self.evidence_menu)
         right_lay.addLayout(review_header)
         self.gallery = EvidenceGallery(self)
         self.gallery.setProperty('taskInteractive',True)
-        self.gallery.setMinimumHeight(150)
+        self.gallery.setMinimumHeight(105)
         self._thumb_labels = self.gallery.labels
         right_lay.addWidget(self.gallery,4)
         self.txt_evidence = QPlainTextEdit()
         self.txt_evidence.setReadOnly(True)
         self.txt_evidence.setPlaceholderText('分析依据、覆盖数量和历史记录状态')
-        self.txt_evidence.setMaximumHeight(100)
+        self.txt_evidence.setMinimumHeight(56)
+        self.txt_evidence.setMaximumHeight(88)
         right_lay.addWidget(self.txt_evidence)
         row = QHBoxLayout()
         # 这两个按钮是阶段一的**唯一产出**：给视频打上明确标记
@@ -453,27 +465,38 @@ class CensorshipPage(QWidget):
         next_button.clicked.connect(self._next_review)
         row.addWidget(next_button)
         right_lay.addLayout(row)
-        # 顺序是"先确认有没有无码版，再替换"：所以这里只负责把选中项送去核查，
-        # 替换入口在「替换版本检索」页。之前直接跳到版本管理，等于跳过了核查这一步。
+        # A local candidate does not require an external search.
+        transfers = QHBoxLayout()
         self.btn_send_versions = QPushButton('送去查无码版')
         self.btn_send_versions.setToolTip('把选中的作品送到「替换版本检索」页核查，只查这些')
         self.btn_send_versions.clicked.connect(self._send_to_lookup)
-        right_lay.addWidget(self.btn_send_versions)
+        transfers.addWidget(self.btn_send_versions)
+        self.btn_pair_local = QPushButton("配对本地版本")
+        self.btn_pair_local.setToolTip("直接把选中项作为原文件送到版本管理，无需联网检索。")
+        self.btn_pair_local.clicked.connect(self._pair_local)
+        transfers.addWidget(self.btn_pair_local)
+        right_lay.addLayout(transfers)
         splitter.addWidget(right)
         splitter.setSizes([580,460])
         layout.addWidget(splitter,1)
-        self._stats_label = QLabel('就绪')
+        self._stats_label = QLabel('等待开始')
         self._stats_label.setWordWrap(True)
         self._stats_label.setProperty('cssClass','muted-label')
         layout.addWidget(self._stats_label)
-        self.sync_status = QLabel('标签同步：人工确认后自动加入；“更多 → 标签同步”查看状态或补同步')
+        self.sync_status = QLabel()
         self.sync_status.setWordWrap(True)
         self.sync_status.setProperty('cssClass', 'muted-label')
-        layout.addWidget(self.sync_status)
         self.library_status = QLabel()
         self.library_status.setWordWrap(True)
         self.library_status.setProperty('cssClass', 'muted-label')
-        layout.addWidget(self.library_status)
+        details = QWidget()
+        detail_layout = QVBoxLayout(details)
+        detail_layout.setContentsMargins(0, 0, 0, 0)
+        for label in (self.data_status, self.sync_status, self.library_status):
+            detail_layout.addWidget(label)
+        self.sync_details = Disclosure("资料库与同步状态", details)
+        self.sync_details.setProperty("taskInteractive", True)
+        layout.addWidget(self.sync_details)
 
         self.settings_dialog = QDialog(self)
         self.settings_dialog.setWindowTitle('检查设置')
@@ -740,7 +763,8 @@ class CensorshipPage(QWidget):
     def _media_changed(self, paths):
         from censor.models import ProcessingStatus
         changed = set(paths)
-        self._pending_results = deque(result for result in self._pending_results if result.path not in changed)
+        if changed:
+            self._discard_pending(changed)
         for path in paths:
             self._media_epochs[path] = self._media_epochs.get(path, 0) + 1
             self._review_overrides.pop(path, None)
@@ -847,6 +871,10 @@ class CensorshipPage(QWidget):
                 from censor.evidence_refresh import has_evidence
                 return ([path for path in files if not stopped() and
                     (not missing_only or path not in bases or not has_evidence(bases[path]))], [])
+            # Large direct imports use the scan worker's streaming cache path.
+            # The small-input shortcut still supports instant, job-free reuse.
+            if len(files) > 160:
+                return files, []
             return self._partition_reusable(files, options, should_stop=stopped, service=service)
         worker = CallWorker(prepare)
         worker.evidence_bases = bases
@@ -872,6 +900,8 @@ class CensorshipPage(QWidget):
     def _prepared_result(self, partition):
         worker = self.sender()
         worker.delivered = True
+        if self._scan_closing or worker is not self._prepare_worker:
+            return
         if worker.delivery_context != self._scan_context() or worker._stopped:
             self._set_running(False)
             self._stats_label.setText('配置或范围已变更，旧准备结果已丢弃，请重新开始')
@@ -919,6 +949,9 @@ class CensorshipPage(QWidget):
         )
         self._worker.delivery_context = self._scan_context()
         self._worker.media_epochs = dict(self._media_epochs)
+        if hasattr(self._worker, "limit_delivery"):
+            self._worker.limit_delivery()
+            self.destroyed.connect(self._worker.stop)
         self._worker.item_done.connect(self._queue_scan_item)
         self._worker.discovered.connect(self._on_discovered)
         self._worker.task_status.connect(self._on_task_status)
@@ -942,11 +975,10 @@ class CensorshipPage(QWidget):
         context = getattr(worker, 'delivery_context', None)
         if context is not None and context != self._scan_context():
             return
-        seen = set(self._submitted)
         for path in paths:
-            if path not in seen:
+            if path not in self._submitted_set:
                 self._submitted.append(path)
-                seen.add(path)
+                self._submitted_set.add(path)
 
     def _deepen_current(self):
         paths = self._selected_visible_paths()
@@ -1144,13 +1176,16 @@ class CensorshipPage(QWidget):
         self._history_loading = False
         self._set_running(False)
         loaded = len(self._results)
+        self._history_complete = not (summary.get("error") or summary.get("cancelled"))
         if summary.get('error'):
             title = f'历史读取失败 · 已保留 {loaded} 条'
         elif summary.get('cancelled'):
             title = f'历史加载已停止 · 已加载 {loaded} 条，记录仍保存在数据库'
         else:
             skipped = summary['read'] - loaded
-            title = f'历史已全部加载 · {loaded} 条，尚未校验当前文件'
+            title = (f'历史已全部加载 · {loaded} 条，尚未校验当前文件' if loaded
+                     else '历史已全部加载 · 暂无记录。请添加文件或从媒体库导入。')
+            self.progress_detail.setVisible(bool(loaded))
             if skipped:
                 title += f' · 跳过 {skipped} 条损坏记录'
         self.progress_title.setText(title)
@@ -1168,24 +1203,28 @@ class CensorshipPage(QWidget):
         self.metadata_controller.pause()
         if self._history_loading:
             self._history_loading = False
-            self._pending_results.clear()
+            self._discard_pending()
             self._render_timer.stop()
         stop_page(self)
         self.progress_title.setText('已请求停止，正在收尾…')
 
     def _set_running(self, running: bool) -> None:
         self.btn_stop.setEnabled(running)
+        self.btn_stop.setVisible(running)
+        self.scan_progress.setVisible(running)
+        if running:
+            self.progress_detail.show()
 
     def shutdown(self) -> None:
+        self._scan_closing = True
         self._cancel_startup()
         self._evidence_requests.clear()
         self._evidence_queue_timer.stop()
         self.library_review.shutdown()
         self.metadata_controller.pause()
-        if self._history_loading:
-            self._history_loading = False
-            self._pending_results.clear()
-            self._render_timer.stop()
+        self._history_loading = False
+        self._discard_pending()
+        self._render_timer.stop()
         self.workspace.save()
         if self._conn_check is not None and self._conn_check.isRunning():
             self._conn_check.stop()
@@ -1196,10 +1235,15 @@ class CensorshipPage(QWidget):
     @Slot(object)
     def _queue_scan_item(self, result):
         worker = self.sender()
-        if (worker.delivery_context != self._scan_context()
-                or worker.media_epochs.get(result.path, 0) != self._media_epochs.get(result.path, 0)):
+        gate = getattr(worker, "delivery_gate", None)
+        if (self._scan_closing or worker is None or
+                worker.media_epochs.get(result.path, 0) != self._media_epochs.get(result.path, 0)):
+            if gate is not None:
+                gate.release()
             return
-        # Keep the context with queued render items as well as at signal receipt.
+        if gate is not None:
+            self._delivery_gates[id(result)] = gate
+        # Validate the configuration once per rendered batch, not twice per row.
         result._delivery_context = worker.delivery_context
         result._media_epoch = worker.media_epochs.get(result.path, 0)
         self._queue_item(result)
@@ -1209,18 +1253,47 @@ class CensorshipPage(QWidget):
         if not self._render_timer.isActive():
             self._render_timer.start()
 
+    def _ack_render(self, result):
+        gate = self._delivery_gates.pop(id(result), None)
+        if gate is not None:
+            gate.release()
+
+    def _discard_pending(self, paths=None):
+        kept = deque()
+        while self._pending_results:
+            result = self._pending_results.popleft()
+            if paths is None or result.path in paths:
+                self._ack_render(result)
+            else:
+                kept.append(result)
+        self._pending_results = kept
+
     def _drain_results(self):
         self._batching = True
+        deadline = time.perf_counter() + .012
+        sorting = self.table.isSortingEnabled()
         self.table.setUpdatesEnabled(False)
         self.table.setSortingEnabled(False)
         try:
-            for _ in range(min(40,len(self._pending_results))):
-                self._on_item(self._pending_results.popleft())
+            for _ in range(min(64, len(self._pending_results))):
+                result = self._pending_results.popleft()
+                try:
+                    self._on_item(result)
+                finally:
+                    self._ack_render(result)
+                if time.perf_counter() >= deadline:
+                    break
         finally:
+            self._render_context = None
             self._batching = False
-            self.table.setSortingEnabled(True)
+            self.table.setSortingEnabled(sorting)
             self.table.setUpdatesEnabled(True)
-        self._apply_filter()
+        # The presenter already applied each new row's predicate. With all rows
+        # visible, sorting cannot move a hidden row into view.
+        if not self._pending_results or self._current_view() is not WorkflowView.ALL or self._scope_query() != ReviewQuery():
+            self._apply_filter()
+        else:
+            self._stats_label.setText(f"已呈现 {len(self._results)} 条 · 等待呈现 {len(self._pending_results)} 条")
         if not self._pending_results:
             self._render_timer.stop()
             self._finish_batch_review_navigation()
@@ -1230,7 +1303,10 @@ class CensorshipPage(QWidget):
                 self._finish_view()
 
     def _on_item(self, result: VideoVerdict) -> None:
-        if (getattr(result, '_delivery_context', self._scan_context()) != self._scan_context()
+        context = getattr(result, '_delivery_context', None)
+        if context is not None and self._batching and self._render_context is None:
+            self._render_context = self._scan_context()
+        if ((context is not None and context != (self._render_context or self._scan_context()))
                 or getattr(result, '_media_epoch', self._media_epochs.get(result.path, 0))
                 != self._media_epochs.get(result.path, 0)):
             return
@@ -1291,6 +1367,7 @@ class CensorshipPage(QWidget):
         self.progress_detail.setToolTip(status.get('detail',''))
 
     def _on_log(self, message: str) -> None:
+        self.progress_detail.show()
         self.progress_detail.setText(message)
         self.progress_detail.setToolTip(message)
 
@@ -1447,7 +1524,10 @@ class CensorshipPage(QWidget):
         self.combo_filter.setCurrentIndex(self.combo_filter.findData(WorkflowView.ALL.value))
         self.combo_conclusion.setCurrentIndex(self.combo_conclusion.findData(CensorState.CENSORED.value))
         self.combo_favorite.setCurrentIndex(self.combo_favorite.findData('favorite'))
-        self._load_history()
+        if not self._history_complete:
+            self._load_history()
+        else:
+            self._apply_filter()
 
     def _selected_visible_paths(self):
         return self._table_presenter.selected_paths()
@@ -1456,6 +1536,14 @@ class CensorshipPage(QWidget):
         from PySide6.QtWidgets import QApplication
         selected = self._selected_visible_paths()
         QApplication.clipboard().setText('\n'.join(selected if paths else [os.path.basename(p) for p in selected]))
+
+    def _pair_local(self):
+        paths = list(dict.fromkeys(self._selected_visible_paths()))
+        if not paths:
+            self._flash("请选择需要配对的原文件，可按 Ctrl 或 Shift 多选。")
+            return
+        from ui.services import events
+        events.media_upgrade_requested.emit(paths)
 
     def _send_to_lookup(self):
         paths = self._selected_visible_paths()
@@ -1503,9 +1591,25 @@ class CensorshipPage(QWidget):
     def on_config_changed(self):
         from ui.services import refresh_configuration
         refresh_configuration(self)
+        self._show_sync_status()
         self.library_review.reload()
 
+    def _show_sync_status(self, message=""):
+        targets = [name for enabled, name in (
+            (self.cfg.censor_sync_nfo, "NFO"), (self.cfg.censor_sync_jellyfin, "媒体服务器")
+        ) if enabled]
+        if not targets:
+            self.sync_status.setText("标签同步已关闭，人工确认仅保存在本地。")
+            return
+        self.sync_status.setText(message or "人工确认后同步至 " + "、".join(targets) + "。可在「更多」查看状态。")
+
     def _apply_filter(self) -> None:
+        if hasattr(self, "advanced"):
+            filters_active = bool(self._selected_tags or self._selected_actors or self._extra.active
+                                  or self.combo_favorite.currentData() != "all"
+                                  or self.combo_playback.currentData() != "all")
+            self.advanced.toggle.setToolTip("已应用附加筛选，可展开检查或清除筛选。"
+                                           if filters_active else "按喜欢、播放状态、演员或标签筛选。")
         projection = self._filter_projection()
         view = self._current_view()
         for row in range(self.table.rowCount()):
@@ -1809,6 +1913,7 @@ class CensorshipPage(QWidget):
     def _clear(self) -> None:
         if busy(self):
             return
+        self._history_complete = False
         self.table.setRowCount(0)
         self._results.clear()
         self._evidence_requests.clear()
@@ -1816,9 +1921,10 @@ class CensorshipPage(QWidget):
         self._batch_review_navigation = None
         self._category_counts.clear()
         self._review_overrides.clear()
-        self._pending_results.clear()
+        self._discard_pending()
         self._render_timer.stop()
         self._submitted.clear()
+        self._submitted_set.clear()
         self._table_presenter.clear()
         self._current = None
         self.gallery.show_candidates([])
@@ -1868,13 +1974,17 @@ class CensorshipPage(QWidget):
         confirmed_censored = projection['confirmed_censored']
         confirmed_clean = counts[ReviewBucket.CONFIRMED] - confirmed_censored
         self._update_view_labels(self._view_totals(projection['scoped']), self._view_totals(counts))
+        if not self._results and not self._pending_results:
+            self._stats_label.setText("选中视频后查看证据，再进行人工确认。")
+            return
+        self._stats_label.setToolTip(
+            f"已确认无码 {confirmed_clean} · 低风险 {counts[ReviewBucket.LOW_RISK]}"
+            f" · 已延后 {counts[ReviewBucket.DEFERRED]}"
+        )
         self._stats_label.setText(
             f'列表 {len(self._results)} · 筛选匹配 {sum(projection["scoped"].values())}'
             f' · 当前显示 {projection["visible"]} · 全列表统计：待处理 {todo}'
             f' · 已确认有码 {confirmed_censored}（在「替换版本检索」页提交）'
-            f' · 已确认无码 {confirmed_clean}'
-            f' · 低风险 {counts[ReviewBucket.LOW_RISK]}'
-            f' · 已延后 {counts[ReviewBucket.DEFERRED]}'
             + (f' · 正在呈现 {len(self._pending_results)} 条结果' if self._pending_results else ''))
 
     def _update_view_labels(self, counts: dict, totals=None) -> None:

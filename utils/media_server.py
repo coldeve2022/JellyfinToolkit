@@ -47,6 +47,28 @@ KIND_UNKNOWN = "unknown"
 
 ALL_KINDS = (KIND_AUTO, KIND_JELLYFIN, KIND_EMBY)
 
+
+def checked_item_page(data, start, expected, seen, error):
+    """Advance by the actual server page size, rejecting gaps and repeated pages."""
+    if not isinstance(data, dict) or not isinstance(data.get("Items"), list):
+        raise error("服务器没有返回有效的条目清单，请重新扫描。")
+    items = data["Items"]
+    total = data.get("TotalRecordCount", expected)
+    if total is None:
+        total = start + len(items)
+    if (type(total) is not int or total < start + len(items)
+            or (expected is not None and total != expected)
+            or (not items and start < total)):
+        raise error("服务器分页结果不完整或库数量已变化，请重新扫描。")
+    for row in items:
+        if not isinstance(row, dict) or not row.get("Id"):
+            raise error("服务器返回了无法识别的条目，请重新扫描。")
+        uid = str(row["Id"])
+        if uid in seen:
+            raise error("服务器分页返回了重复条目，已停止读取，请重新扫描。")
+        seen.add(uid)
+    return items, total
+
 #: 界面下拉用的 (值, 显示名) —— 集中在这里，避免 UI 与配置漂移
 KIND_CHOICES = (
     (KIND_AUTO, "自动检测（推荐）"),

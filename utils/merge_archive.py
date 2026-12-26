@@ -379,6 +379,7 @@ def archive_group_for_merge(
                 allow_overwrite=False,
                 kind="merge_archive",
                 session_id=session,
+                expected_source_hash=entry["expected_hash"],
             )
             entry["operation_id"] = result["operation_id"]
             entry["state"] = result["state"]
@@ -396,6 +397,7 @@ def archive_group_for_merge(
                 allow_overwrite=False,
                 kind="merge_finalize",
                 session_id=session,
+                expected_source_hash=output_entry["expected_hash"],
             )
             output_entry.update(operation_id=result["operation_id"], state=result["state"])
             if not result["ok"]:
@@ -483,12 +485,16 @@ def restore_entry(entry: dict) -> tuple[bool, str]:
         return False, str(e)
     from utils.file_ops import safe_replace, file_hash
 
+    expected = entry.get("expected_hash")
+    if expected and file_hash(backup) != expected:
+        return False, "备份文件与归档记录不一致，已拒绝恢复。"
     if original.exists():
         if original.is_file() and file_hash(original) == file_hash(backup):
             return True, str(original)
         return False, "原路径已被其它文件占用，请先恢复该会话的合并输出"
     result = safe_replace(
-        backup, original, move_source=True, allow_overwrite=False, kind="archive_restore"
+        backup, original, move_source=True, allow_overwrite=False, kind="archive_restore",
+        expected_source_hash=expected,
     )
     return result["ok"], str(original) if result["ok"] else result["error"]
 

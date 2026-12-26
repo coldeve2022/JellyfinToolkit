@@ -36,6 +36,7 @@ class AutomationWorker(QThread):
                 progress=self.progress.emit,
                 should_stop=lambda: self._stopped,
             )
+            self.stats = {"status": report.get("status"), "error": report.get("error")}
             self.report_ready.emit(report)
             if report.get("status") == "failed":
                 self.error.emit(report.get("error") or "自动化失败")

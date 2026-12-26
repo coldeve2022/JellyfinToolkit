@@ -196,7 +196,9 @@ def test_worker_repair_timeout_kills_and_keeps_original(tmp_path, monkeypatch):
     actual = subprocess.Popen
 
     def launch(cmd, **kwargs):
-        if Path(cmd[0]).name.lower().startswith("ffmpeg"):
+        # Only stall the actual repair. Independent synthetic encoder probes
+        # run before the repair timeout starts and must be allowed to finish.
+        if Path(cmd[0]).name.lower().startswith("ffmpeg") and "-err_detect" in cmd:
             return actual([sys.executable, "-c", "import time;time.sleep(5)"], **kwargs)
         return actual(cmd, **kwargs)
 

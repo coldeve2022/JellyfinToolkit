@@ -4,7 +4,7 @@ import sqlite3
 
 import pytest
 
-from workers.database import transfer_userdata
+from utils.db_transfer import transfer_userdata
 
 
 def _make_db(path, ts_paths, mp4_paths=None, userdata=None):
@@ -149,3 +149,55 @@ def test_stop_flag(tmp_path):
 def test_missing_db_raises(tmp_path):
     with pytest.raises(FileNotFoundError):
         transfer_userdata(tmp_path / "nope.db", tmp_path / "nope2.db")
+
+
+def _sample_db_pair(tmp_path, mp4_paths):
+    old, new = tmp_path / "old.db", tmp_path / "new.db"
+    _make_db(old, ["/A.ts", "/B.ts"], userdata={
+        "/A.ts": [("user", "key", 1, 1, "2024-01-01", 0, 5, 100, 1, 5.0, 1, None)],
+    })
+    _make_db(new, [], mp4_paths=mp4_paths)
+    return old, new
+
+
+def test_cancel_before_commit_rolls_back_without_success_signal(tmp_path):
+    old, new = _sample_db_pair(tmp_path, ["/A.mp4"])
+    logs, progress = [], []
+    stats = transfer_userdata(
+        old, new, logs.append, progress.append, lambda: any("未找到:" in line for line in logs)
+    )
+    assert stats["cancelled"] and stats["transferred"] == 0
+    assert not _read_userdata(new)
+    assert 100 not in progress
+    assert "回滚" in logs[-1] and "完成" not in logs[-1]
+
+
+def test_unmatched_paths_also_advance_progress(tmp_path):
+    old, new = _sample_db_pair(tmp_path, [])
+    progress = []
+    stats = transfer_userdata(old, new, progress=progress.append)
+    assert stats["not_found"] == 2
+    assert progress == [50, 100]
+
+
+def test_conflicting_targets_are_not_picked_by_sqlite_row_order(tmp_path):
+    old, new = _sample_db_pair(tmp_path, ["/A.mp4", "/a.MP4"])
+    stats = transfer_userdata(old, new)
+    assert stats["ambiguous"] == 1 and stats["transferred"] == 0
+    assert not _read_userdata(new)
+
+
+def test_empty_target_retains_key_and_unrelated_columns(tmp_path):
+    old, new = _sample_db_pair(tmp_path, ["/A.mp4"])
+    conn = sqlite3.connect(new)
+    try:
+        conn.executescript("""
+            ALTER TABLE UserData ADD COLUMN LocalSetting TEXT;
+            INSERT INTO UserData(ItemId,UserId,CustomDataKey,LocalSetting)
+            VALUES ('mp4-0','user','new-key','keep');
+        """)
+    finally:
+        conn.close()
+    assert transfer_userdata(old, new)["transferred"] == 1
+    row, = _read_userdata(new)
+    assert row[2] == "new-key" and row[8] == 100 and row[-1] == "keep"

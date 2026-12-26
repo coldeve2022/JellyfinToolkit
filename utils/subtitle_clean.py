@@ -464,9 +464,10 @@ class SubtitleIndex:
     walk or linear search. scandir usually supplies file type without a stat.
     """
 
-    def __init__(self, should_stop=None):
+    def __init__(self, should_stop=None, *, strict=False):
         self._folders = {}
         self._should_stop = should_stop or (lambda: False)
+        self._strict = strict
 
     def matches(self, folder, stem, formats):
         if self._should_stop():
@@ -487,13 +488,17 @@ class SubtitleIndex:
                             if not entry.is_file():
                                 continue
                         except OSError:
+                            if self._strict:
+                                raise
                             continue
                         name = path.stem
                         prefixes = [name[:i] for i, char in enumerate(name) if char == "."]
                         for prefix in [name, *prefixes]:
                             names.setdefault(prefix, []).append(path)
             except OSError as exc:
-                if isinstance(exc, InterruptedError):
+                if isinstance(exc, InterruptedError) or (
+                    self._strict and not isinstance(exc, (FileNotFoundError, NotADirectoryError))
+                ):
                     raise
             self._folders[key] = names
         return [p for p in self._folders[key].get(stem, ()) if p.suffix.lower().lstrip(".") in formats]

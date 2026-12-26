@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from typing import Callable, Optional
 
 __all__ = ["run_streaming", "creation_flags", "apply_process_prefs", "psutil_available"]
@@ -176,6 +177,8 @@ def run_streaming(
     """同步跑完 ``cmd``，边跑边把每一行输出交给 ``on_line``。
 
     返回 ``{"code", "stopped", "timed_out", "error", "lines"}``。
+    lines 仅供错误诊断，保留最后 256 行，每行最多 4096 字符。
+    完整输出交给 on_line，超长无换行流分段交付。
 
     ``should_stop`` 每收到一行输出就查一次；返回 True 时**结束整个进程组**
     （Windows 上这些工具内部还会拉起 ffmpeg，只 kill 主进程会留下占显存的孤儿）。
@@ -258,7 +261,7 @@ def run_streaming(
             }
     apply_process_prefs(proc, cpu_affinity=cpu_affinity)
 
-    lines: list = []
+    lines = deque(maxlen=256)
     stopped = False
     timed_out = False
     deadline = (time.monotonic() + timeout) if timeout else None
@@ -268,9 +271,13 @@ def run_streaming(
     # 那时用户点停止是没反应的。
     def _reader():
         try:
-            for raw in proc.stdout:  # type: ignore[union-attr]
+            stream = proc.stdout
+            # Subprocess pipes support bounded reads. Test transports and
+            # iterators supplying pre-split lines don't necessarily do so.
+            chunks = iter(lambda: stream.readline(65536), "") if hasattr(stream, "readline") else stream
+            for raw in chunks:
                 line = raw.rstrip("\r\n")
-                lines.append(line)
+                lines.append(line[-4096:])
                 try:
                     on_line(line)
                 except Exception:  # noqa: BLE001  界面回调出错不该拖垮采集
@@ -294,7 +301,11 @@ def run_streaming(
                 timed_out = True
                 _terminate(proc)
                 break
-            time.sleep(0.15)
+            try:
+                proc.wait(timeout=0.08)
+            except subprocess.TimeoutExpired:
+                continue
+            break
     except Exception as exc:
         monitor_error = f"进程监测失败：{exc}"
     finally:
@@ -318,7 +329,7 @@ def run_streaming(
         "stopped": stopped,
         "timed_out": timed_out,
         "error": error,
-        "lines": lines,
+        "lines": list(lines),
     }
 
 

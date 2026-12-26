@@ -7,17 +7,15 @@ import sys
 import json
 from ui.services import CallWorker
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Signal, QTimer
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
-    QHBoxLayout,
     QLabel,
     QPushButton,
     QLineEdit,
     QSpinBox,
     QTextEdit,
-    QGroupBox,
     QMessageBox,
     QFileDialog,
     QScrollArea,
@@ -32,6 +30,13 @@ from PySide6.QtWidgets import QApplication as QApplication
 
 from config import ToolkitConfig
 from ui import theme
+from ui.glass import GlassTabs
+from ui.forms import Section, button, check, choice, message, number
+from ui.workflow import ActionBar, PageHeader
+from ui.disclosure import Disclosure
+from ui.media_controls import (
+    ACCELERATORS, ENCODERS, MediaDefaults, combo_value, fill_combo, set_combo_value,
+)
 from utils import library_source, media_server
 
 
@@ -45,630 +50,502 @@ class SettingsPage(QWidget):
         super().__init__(parent)
         self.cfg = cfg
         self._jf_plan = None
+        self._connection_revision = 0
         self._setup_ui()
+        self._reset_pending = False
+        self._loaded_fields = self._form_values(validate=False)
+        self._shared_fields = MediaDefaults(
+            cfg, whisper_tool_path=self.input_whisper_tool, lada_cli_path=self.input_lada_cli,
+            jellyfin_user_id=self.combo_user,
+        )
 
-    def _setup_ui(self) -> None:
-        # 滚动区域
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setStyleSheet("QScrollArea { border: none; }")
+    def _sync_external_fields(self):
+        if not self._reset_pending:
+            for name in self._shared_fields.refresh():
+                self._loaded_fields[name] = getattr(self.cfg, name)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_external_fields()
+
+    def _setup_ui(self):
+        self.btn_reset = button("恢复全部默认值…", self._confirm_reset)
+        self.btn_reset.setToolTip("影响所有分类和连接信息。需确认并保存后生效。")
+        self.btn_reset.setProperty("cssClass", "text-action")
+        self.search = QLineEdit()
+        self.search.setAccessibleName("搜索设置")
+        self.search.setPlaceholderText("搜索所有设置")
+        self.search.setMinimumWidth(158)
+        self.search.setClearButtonEnabled(True)
+        self.search.setMaximumWidth(236)
+        self.search.setProperty("taskInteractive", True)
+        header = PageHeader("设置", actions=(self.search, self.btn_reset))
+        self.sections = GlassTabs()
+        self.sections.setAccessibleName("设置分类")
+        self.sections.setUsesScrollButtons(True)
+        self.sections.setDrawBase(False)
+        self._sections = {
+            "连接": self._connections(),
+            "外观": self._appearance(),
+            "分析与 AI": self._analysis(),
+            "媒体工具": self._media_tools(),
+            "分集合并": self._merge(),
+            "版本检索": self._release(),
+        }
         content = QWidget()
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(16)
-
-        title = QLabel("设置")
-        title.setProperty("cssClass", "page-title")
-        layout.addWidget(title)
-
-        # ── 外观设置 ──
-        look_group = QGroupBox("外观主题")
-        lg = QVBoxLayout(look_group)
-        theme_row = QHBoxLayout()
-        theme_row.addWidget(QLabel("界面主题:"))
-        self.combo_theme = QComboBox()
-        for name in theme.theme_names():
-            self.combo_theme.addItem(theme.THEMES[name]["name"], name)
-        idx = self.combo_theme.findData(self.cfg.theme)
-        if idx >= 0:
-            self.combo_theme.setCurrentIndex(idx)
-        # 选择即预览（切换主题可随时保存）
-        self.combo_theme.currentIndexChanged.connect(self._preview_theme)
-        theme_row.addWidget(self.combo_theme)
-        theme_row.addStretch()
-        lg.addLayout(theme_row)
-
-        apply_hint = QLabel("选择后立即预览，点击底部「保存设置」生效并记住。")
-        apply_hint.setProperty("cssClass", "subtitle")
-        lg.addWidget(apply_hint)
-        layout.addWidget(look_group)
-
-        # ── 媒体库数据源 ──
-        path_group = QGroupBox("媒体库数据源（Jellyfin / Emby）")
-        pg = QVBoxLayout(path_group)
-
-        r0 = QHBoxLayout()
-        r0.addWidget(QLabel("数据来源:"))
-        self.combo_source = QComboBox()
-        for value, label, tip in library_source.SOURCE_CHOICES:
-            self.combo_source.addItem(label, value)
-            self.combo_source.setItemData(self.combo_source.count() - 1, tip, Qt.ToolTipRole)
-        idx = self.combo_source.findData(library_source.normalize_source(self.cfg.library_source))
-        if idx >= 0:
-            self.combo_source.setCurrentIndex(idx)
-        self.combo_source.currentIndexChanged.connect(lambda _=0: self._refresh_source_hint())
-        r0.addWidget(self.combo_source)
-        r0.addSpacing(16)
-        r0.addWidget(QLabel("服务端类型:"))
-        self.combo_server_kind = QComboBox()
-        for value, label in media_server.KIND_CHOICES:
-            self.combo_server_kind.addItem(label, value)
-        kidx = self.combo_server_kind.findData(media_server.normalize_kind(self.cfg.server_type))
-        if kidx >= 0:
-            self.combo_server_kind.setCurrentIndex(kidx)
-        r0.addWidget(self.combo_server_kind)
-        r0.addStretch()
-        pg.addLayout(r0)
-
-        r1 = QHBoxLayout()
-        r1.addWidget(QLabel("数据库路径:"))
-        self.input_db = QLineEdit(self.cfg.jellyfin_db_path)
-        self.input_db.setPlaceholderText("留空 = 自动检测（Jellyfin / Emby 的常见安装位置都会扫）")
-        r1.addWidget(self.input_db)
-        b1 = QPushButton("浏览")
-        b1.clicked.connect(
-            lambda: self._browse(
-                self.input_db, "选择 jellyfin.db / library.db", "SQLite (*.db);;*.*"
-            )
-        )
-        r1.addWidget(b1)
-        self.btn_detect_db = QPushButton("自动检测")
-        self.btn_detect_db.clicked.connect(self._detect_library)
-        r1.addWidget(self.btn_detect_db)
-        pg.addLayout(r1)
-
-        r2 = QHBoxLayout()
-        r2.addWidget(QLabel("数据目录:"))
-        self.input_data = QLineEdit(self.cfg.jellyfin_data_dir)
-        r2.addWidget(self.input_data)
-        b2 = QPushButton("浏览")
-        b2.clicked.connect(lambda: self._browse(self.input_data, "选择 data 目录"))
-        r2.addWidget(b2)
-        pg.addLayout(r2)
-
-        self.lbl_source_now = QLabel("")
-        self.lbl_source_now.setProperty("cssClass", "subtitle")
-        self.lbl_source_now.setWordWrap(True)
-        pg.addWidget(self.lbl_source_now)
-        user_row = QHBoxLayout()
-        user_row.addWidget(QLabel("观看用户："))
-        self.combo_user = QComboBox()
-        self.combo_user.addItem("未选择（多用户必须选择）", "")
-        if self.cfg.jellyfin_user_id:
-            self.combo_user.addItem(self.cfg.jellyfin_user_id, self.cfg.jellyfin_user_id)
-            self.combo_user.setCurrentIndex(1)
-        user_row.addWidget(self.combo_user, 1)
-        self.btn_users = QPushButton("读取服务器用户")
-        self.btn_users.clicked.connect(self._load_users)
-        user_row.addWidget(self.btn_users)
-        pg.addLayout(user_row)
-        mapping_label = QLabel("媒体路径映射：把服务器路径对应到本机目录，远程库才能处理本地文件。")
-        mapping_label.setWordWrap(True)
-        pg.addWidget(mapping_label)
-        self.mapping_table = QTableWidget(0, 2)
-        self.mapping_table.setHorizontalHeaderLabels(["服务器目录", "本机目录"])
-        self.mapping_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.mapping_table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.mapping_table.setMaximumHeight(155)
-        self.mapping_table.verticalHeader().hide()
-        pg.addWidget(self.mapping_table)
-        mapping_actions = QHBoxLayout()
-        for text, callback in [
-            ("添加映射", self._add_mapping),
-            ("删除选中", self._remove_mappings),
-            ("选择本机目录…", self._choose_mapping_local),
-        ]:
-            button = QPushButton(text)
-            button.clicked.connect(callback)
-            mapping_actions.addWidget(button)
-        pg.addLayout(mapping_actions)
-        advanced = QPushButton("高级：JSON 导入 / 导出")
-        advanced.setCheckable(True)
-        pg.addWidget(advanced)
-        self.input_mappings = QTextEdit()
-        self.input_mappings.setMaximumHeight(100)
-        # 示例路径用显而易见的假路径（CI 的守卫会拒绝真机盘符）
-        self.input_mappings.setPlaceholderText(
-            json.dumps([{"remote": "/media/movies", "local": r"C:\Media"}], ensure_ascii=False)
-        )
-        self.input_mappings.setPlainText(
-            json.dumps(self.cfg.library_path_mappings, ensure_ascii=False, indent=2)
-        )
-        self.input_mappings.hide()
-        advanced.toggled.connect(self.input_mappings.setVisible)
-        pg.addWidget(self.input_mappings)
-        self.input_mappings.textChanged.connect(self._import_mapping_json)
-        self.mapping_table.itemChanged.connect(self._export_mapping_json)
-        self._import_mapping_json()
-
-        r2b = QHBoxLayout()
-        r2b.addWidget(QLabel("清理排除目录关键词(逗号分隔):"))
-        self.input_exclude = QLineEdit(", ".join(self.cfg.exclude_path_keywords))
-        r2b.addWidget(self.input_exclude)
-        pg.addLayout(r2b)
-
-        layout.addWidget(path_group)
-
-        # ── 评分阈值 ──
-        th_group = QGroupBox("智能评分阈值")
-        th_box = QVBoxLayout(th_group)
-        th_row = QHBoxLayout()
-        th_row.addWidget(QLabel("「可能喜欢」命中度 ≥ %:"))
-        self.spin_th_keep = QSpinBox()
-        self.spin_th_keep.setRange(40, 100)
-        self.spin_th_keep.setValue(self.cfg.score_th_keep)
-        th_row.addWidget(self.spin_th_keep)
-        th_row.addSpacing(16)
-        th_row.addWidget(QLabel("「建议删除」命中度 ≤ %:"))
-        self.spin_th_delete = QSpinBox()
-        self.spin_th_delete.setRange(5, 50)
-        self.spin_th_delete.setValue(self.cfg.score_th_delete)
-        th_row.addWidget(self.spin_th_delete)
-        th_row.addStretch()
-        th_box.addLayout(th_row)
-        th_hint = QLabel(
-            '命中度 = 作品内容特征命中你"喜欢史"的比例。阈值越激进，建议删除越多、待复核越少。'
-        )
-        th_hint.setProperty("cssClass", "subtitle")
-        th_box.addWidget(th_hint)
-        layout.addWidget(th_group)
-
-        # ── 增强匹配开关 ──
-        enh_group = QGroupBox("增强匹配（可对比优化前后）")
-        enh_box = QVBoxLayout(enh_group)
-        self.check_enhance = QCheckBox("启用：相似锚点 + 题材共现 + AI 语义注入 + 反馈循环")
-        self.check_enhance.setChecked(self.cfg.enhance_match)
-        enh_box.addWidget(self.check_enhance)
-
-        eng_row = QHBoxLayout()
-        eng_row.addWidget(QLabel("评分引擎:"))
-        self.combo_engine = QComboBox()
-        self.combo_engine.addItem("v2 · 分桶画像+置信度加权+邻域传播（推荐，更准）", "v2")
-        self.combo_engine.addItem("v1 · 基础命中度（保留用于对比）", "v1")
-        idx = self.combo_engine.findData(self.cfg.engine)
-        if idx >= 0:
-            self.combo_engine.setCurrentIndex(idx)
-        eng_row.addWidget(self.combo_engine)
-        eng_row.addStretch()
-        enh_box.addLayout(eng_row)
-
-        enh_hint = QLabel(
-            "开着时：评分额外叠加「与你喜欢作品的整体相似(锚点) + 你常用题材组合的共现」，"
-            "并自动用 AI 提炼的语义标签参与命中；你打标后的反馈立即重排融入画像。\n"
-            "关掉后：评分退回仅基于基础命中度（不含上述增强）。\n"
-            "方便你开/关各跑一次对比优化前后的准确度。"
-        )
-        enh_hint.setProperty("cssClass", "subtitle")
-        enh_hint.setWordWrap(True)
-        enh_box.addWidget(enh_hint)
-        layout.addWidget(enh_group)
-
-        # ── 本地 AI 二次校验 ──
-        ai_group = QGroupBox("本地 AI 二次校验（可选）")
-        aib = QVBoxLayout(ai_group)
-        ar1 = QHBoxLayout()
-        self.ai_enabled = QCheckBox("启用（用本地 LLM 复核删除候选 / 生成画像深度报告）")
-        self.ai_enabled.setChecked(self.cfg.ai_enabled)
-        ar1.addWidget(self.ai_enabled)
-        ar1.addStretch()
-        aib.addLayout(ar1)
-        ar2 = QHBoxLayout()
-        ar2.addWidget(QLabel("接口地址:"))
-        self.input_ai_url = QLineEdit(self.cfg.ai_base_url)
-        ar2.addWidget(self.input_ai_url, 1)
-        ar2.addWidget(QLabel("模型:"))
-        self.input_ai_model = QLineEdit(self.cfg.ai_model)
-        self.input_ai_model.setFixedWidth(200)
-        ar2.addWidget(self.input_ai_model)
-        self.btn_ai_detect = QPushButton("🔎 检测可用模型")
-        self.btn_ai_detect.setToolTip(
-            "按当前接口地址读取 OpenAI 兼容模型列表或 Ollama 原生模型列表；"
-            "使用当前填写的 API Key，不会下载或加载模型。"
-        )
-        self.btn_ai_detect.clicked.connect(self._detect_models)
-        ar2.addWidget(self.btn_ai_detect)
-        aib.addLayout(ar2)
-        ar3 = QHBoxLayout()
-        ar3.addWidget(QLabel("API Key(可选, Ollama留空):"))
-        self.input_ai_key = QLineEdit(self.cfg.ai_key)
-        self.input_ai_key.setEchoMode(QLineEdit.Password)
-        ar3.addWidget(self.input_ai_key, 1)
-        aib.addLayout(ar3)
-        ar4 = QHBoxLayout()
-        self.btn_ai_start = QPushButton("启动本机 Ollama 并重试")
-        self.btn_ai_start.setToolTip(
-            "仅启动已安装且配置为本机默认端口的 Ollama 服务；不下载或运行模型。"
-        )
-        self.btn_ai_start.clicked.connect(self._start_local_ai)
-        ar4.addWidget(self.btn_ai_start)
-        self.ai_status = QLabel("点击检测读取服务状态；修改接口地址后无需先保存。")
-        self.ai_status.setTextFormat(Qt.PlainText)
-        self.ai_status.setWordWrap(True)
-        ar4.addWidget(self.ai_status, 1)
-        aib.addLayout(ar4)
-        self.input_ai_url.textChanged.connect(self._update_ai_start)
-        self._update_ai_start()
-        ai_hint = QLabel(
-            "使用 OpenAI 兼容接口调用本地模型（如 Ollama: http://localhost:11434/v1）。未启用或连不上时，规则结果照常可用。"
-        )
-        ai_hint.setProperty("cssClass", "subtitle")
-        ai_hint.setWordWrap(True)
-        aib.addWidget(ai_hint)
-        layout.addWidget(ai_group)
-
-        # ── 无码关键词 ──
-        kw_group = QGroupBox("无码检测关键词（每行一个）")
-        kw_lay = QVBoxLayout(kw_group)
-        self.keywords_edit = QTextEdit()
-        self.keywords_edit.setPlainText("\n".join(self.cfg.uncensored_keywords))
-        self.keywords_edit.setMaximumHeight(180)
-        kw_lay.addWidget(self.keywords_edit)
-        layout.addWidget(kw_group)
-
-        # ── 字幕/视频格式 ──
-        fmt_group = QGroupBox("格式设置")
-        fmt_lay = QVBoxLayout(fmt_group)
-
-        r3 = QHBoxLayout()
-        r3.addWidget(QLabel("字幕扩展名 (逗号分隔):"))
-        self.input_subs = QLineEdit(", ".join(self.cfg.subtitle_extensions))
-        r3.addWidget(self.input_subs)
-        fmt_lay.addLayout(r3)
-
-        r4 = QHBoxLayout()
-        r4.addWidget(QLabel("视频扩展名 (逗号分隔):"))
-        self.input_vids = QLineEdit(", ".join(self.cfg.video_extensions))
-        r4.addWidget(self.input_vids)
-        fmt_lay.addLayout(r4)
-
-        r5 = QHBoxLayout()
-        r5.addWidget(QLabel("最小视频大小 (MB):"))
-        self.spin_min = QSpinBox()
-        self.spin_min.setRange(0, 10240)
-        self.spin_min.setValue(self.cfg.min_video_size_mb)
-        r5.addWidget(self.spin_min)
-        r5.addStretch()
-        fmt_lay.addLayout(r5)
-
-        layout.addWidget(fmt_group)
-
-        # ── FFmpeg 设置 ──
-        ff_group = QGroupBox("FFmpeg 转码设置")
-        ff_lay = QVBoxLayout(ff_group)
-
-        r5b = QHBoxLayout()
-        r5b.addWidget(QLabel("ffmpeg 路径:"))
-        self.input_ffmpeg_path = QLineEdit(self.cfg.merge_ffmpeg_path)
-        self.input_ffmpeg_path.setPlaceholderText(
-            "留空 = 自动查找（程序目录 / PATH / 常见安装位置）"
-        )
-        r5b.addWidget(self.input_ffmpeg_path, 1)
-        b_ff = QPushButton("浏览")
-        b_ff.clicked.connect(self._browse_ffmpeg)
-        r5b.addWidget(b_ff)
-        b_ff_auto = QPushButton("自动检测")
-        b_ff_auto.clicked.connect(self._autodetect_ffmpeg)
-        r5b.addWidget(b_ff_auto)
-        ff_lay.addLayout(r5b)
-
-        # 显示当前**实际生效**的工具路径（不是配置里写了什么）
-        self.lbl_tool_status = QLabel("")
-        self.lbl_tool_status.setProperty("cssClass", "subtitle")
-        self.lbl_tool_status.setWordWrap(True)
-        ff_lay.addWidget(self.lbl_tool_status)
-        self._refresh_tool_status()
-
-        r6 = QHBoxLayout()
-        r6.addWidget(QLabel("GPU 编码器:"))
-        self.input_codec = QComboBox()
-        self.input_codec.setEditable(True)
-        self._fill_codec_combo(self.cfg.ffmpeg_gpu_codec)
-        r6.addWidget(self.input_codec, 1)
-        r6.addWidget(QLabel("硬解:"))
-        self.input_hw = QComboBox()
-        self.input_hw.setEditable(True)
-        self._fill_hw_combo(self.cfg.ffmpeg_hardware_accel)
-        r6.addWidget(self.input_hw, 1)
-        b_probe = QPushButton("检测本机能力")
-        b_probe.setToolTip(
-            "真跑一次编码/解码来确认本机确实支持，"
-            "而不是看 ffmpeg 的编译期列表（那会把没有的显卡也列成支持）"
-        )
-        b_probe.clicked.connect(self._probe_hardware)
-        r6.addWidget(b_probe)
-        ff_lay.addLayout(r6)
-
-        hw_hint = QLabel(
-            "「自动」= 启动时实测本机能力后再选用；也可手动指定。\n"
-            "手工填的编码器若在本机不可用，执行时会自动回退 libx264 并提示，不会直接失败。"
-        )
-        hw_hint.setProperty("cssClass", "subtitle")
-        hw_hint.setWordWrap(True)
-        ff_lay.addWidget(hw_hint)
-
-        r7 = QHBoxLayout()
-        r7.addWidget(QLabel("转码质量 CRF (15-35):"))
-        self.spin_crf = QSpinBox()
-        self.spin_crf.setRange(15, 35)
-        self.spin_crf.setValue(self.cfg.transcode_crf)
-        r7.addWidget(self.spin_crf)
-
-        r7.addWidget(QLabel("Restored 标记:"))
-        self.input_marker = QLineEdit(self.cfg.restored_suffix_marker)
-        r7.addWidget(self.input_marker)
-        ff_lay.addLayout(r7)
-
-        self.chk_sync_tags = QCheckBox("替换成功后把「有码」等状态标签改成「无码破解」")
-        self.chk_sync_tags.setChecked(bool(self.cfg.sync_uncensored_tags))
-        self.chk_sync_tags.setToolTip(
-            "版本管理替换完成后，NFO 与 Jellyfin 两侧同步改标签：\n"
-            "只动状态类标签（有码 / 薄码 / 无码…），其它标签原样保留；\n"
-            "一个状态标签都没有时会补上「无码破解」。\n"
-            "关闭后只换文件，标签一概不动。"
-        )
-        ff_lay.addWidget(self.chk_sync_tags)
-
-        self.btn_doctor = QPushButton("🩺 环境自检")
-        self.btn_doctor.setToolTip("打印数据目录、工具路径、实测可用编码器/硬解方式")
-        self.btn_doctor.clicked.connect(self._run_doctor)
-        r7.addWidget(self.btn_doctor)
-
-        layout.addWidget(ff_group)
-
-        # ── 分集合并设置 ──
-        merge_group = QGroupBox("分集合并")
-        mg = QVBoxLayout(merge_group)
-
-        mr1 = QHBoxLayout()
-        mr1.addWidget(QLabel("输出容器:"))
-        self.combo_merge_container = QComboBox()
-        for label, value in [
-            ("MP4（推荐）", "mp4"),
-            ("MKV", "mkv"),
-            ("TS", "ts"),
-            ("MOV", "mov"),
-            ("AVI", "avi"),
-            ("WebM", "webm"),
-        ]:
-            self.combo_merge_container.addItem(label, value)
-        idx = self.combo_merge_container.findData(self.cfg.merge_output_container)
-        if idx >= 0:
-            self.combo_merge_container.setCurrentIndex(idx)
-        mr1.addWidget(self.combo_merge_container)
-        mr1.addSpacing(16)
-        mr1.addWidget(QLabel("备份根目录:"))
-        self.input_merge_backup = QLineEdit(self.cfg.merge_backup_root)
-        self.input_merge_backup.setPlaceholderText("留空 = 数据目录下的 backups/")
-        self.input_merge_backup.editingFinished.connect(self._refresh_backup_hint)
-        mr1.addWidget(self.input_merge_backup, 1)
-        b_mb = QPushButton("浏览")
-        b_mb.clicked.connect(lambda: self._browse_dir(self.input_merge_backup))
-        mr1.addWidget(b_mb)
-        mr1.addWidget(QLabel("子目录:"))
-        self.input_merge_subfolder = QLineEdit(self.cfg.merge_original_subfolder)
-        mr1.addWidget(self.input_merge_subfolder)
-        mg.addLayout(mr1)
-
-        self.lbl_backup_hint = QLabel("")
-        self.lbl_backup_hint.setProperty("cssClass", "subtitle")
-        self.lbl_backup_hint.setWordWrap(True)
-        mg.addWidget(self.lbl_backup_hint)
-        self._refresh_backup_hint()
-
-        mr2 = QHBoxLayout()
-        self.check_merge_rename = QCheckBox("替换时把「番号 合并.mp4」改名为「番号.mp4」")
-        self.check_merge_rename.setChecked(self.cfg.merge_rename_to_number)
-        mr2.addWidget(self.check_merge_rename)
-        mr2.addStretch()
-        mr2.addWidget(QLabel("最大分集数:"))
-        self.spin_merge_max_parts = QSpinBox()
-        self.spin_merge_max_parts.setRange(2, 100)
-        self.spin_merge_max_parts.setValue(self.cfg.merge_max_parts)
-        mr2.addWidget(self.spin_merge_max_parts)
-        mr2.addSpacing(16)
-        mr2.addWidget(QLabel("最短分集秒数:"))
-        self.spin_merge_min_part = QDoubleSpinBox()
-        self.spin_merge_min_part.setRange(0.0, 600.0)
-        self.spin_merge_min_part.setDecimals(1)
-        self.spin_merge_min_part.setSingleStep(0.5)
-        self.spin_merge_min_part.setValue(self.cfg.merge_min_part_seconds)
-        mr2.addWidget(self.spin_merge_min_part)
-        mr2.addSpacing(16)
-        mr2.addWidget(QLabel("单文件超时(秒):"))
-        self.spin_merge_timeout = QSpinBox()
-        self.spin_merge_timeout.setRange(60, 86400)
-        self.spin_merge_timeout.setValue(self.cfg.merge_timeout_per_file)
-        mr2.addWidget(self.spin_merge_timeout)
-        mg.addLayout(mr2)
-
-        mr3 = QHBoxLayout()
-        mr3.addWidget(QLabel("去重抽帧数:"))
-        self.spin_merge_dup_frames = QSpinBox()
-        self.spin_merge_dup_frames.setRange(1, 30)
-        self.spin_merge_dup_frames.setValue(self.cfg.merge_dup_frame_count)
-        mr3.addWidget(self.spin_merge_dup_frames)
-        mr3.addSpacing(16)
-        mr3.addWidget(QLabel("Hamming 距离:"))
-        self.spin_merge_dup_distance = QSpinBox()
-        self.spin_merge_dup_distance.setRange(1, 32)
-        self.spin_merge_dup_distance.setValue(self.cfg.merge_dup_hash_distance)
-        mr3.addWidget(self.spin_merge_dup_distance)
-        mr3.addSpacing(16)
-        mr3.addWidget(QLabel("相似阈值:"))
-        self.spin_merge_dup_sim = QDoubleSpinBox()
-        self.spin_merge_dup_sim.setRange(0.50, 1.00)
-        self.spin_merge_dup_sim.setSingleStep(0.05)
-        self.spin_merge_dup_sim.setDecimals(2)
-        self.spin_merge_dup_sim.setValue(self.cfg.merge_dup_sim_threshold)
-        mr3.addWidget(self.spin_merge_dup_sim)
-        mr3.addStretch()
-        mg.addLayout(mr3)
-
-        merge_hint = QLabel(
-            "抽帧数/距离/阈值只影响「疑似重复分集」的识别；正常 CD1/CD2 不会额外抽帧，"
-            "因此合并本身仍是 -c copy 无损封装，不重编码、不耗 CPU。"
-        )
-        merge_hint.setProperty("cssClass", "subtitle")
-        merge_hint.setWordWrap(True)
-        mg.addWidget(merge_hint)
-        layout.addWidget(merge_group)
-
-        # ── 第三方工具（批量生成字幕 / 画面修复）──
-        # 这两项功能的主体都在**别人写的程序**里，所以这里最重要的是
-        # "告诉我在哪" + "去哪儿拿"。路径留空 = 自动查找，不写死任何目录。
-        ext_group = QGroupBox("第三方工具（批量生成字幕 / 画面修复）")
-        ext_lay = QVBoxLayout(ext_group)
-        ext_hint = QLabel(
-            "这两项功能依赖你自己安装的第三方程序，本程序不附带也不下载它们。\n"
-            "路径留空 = 自动查找常见位置；填 exe 的完整路径或它所在的文件夹都可以。\n"
-            "拿不准去哪儿下载，就去对应功能页点「怎么获取？」看指引。"
-        )
-        ext_hint.setWordWrap(True)
-        ext_lay.addWidget(ext_hint)
-
-        w1 = QHBoxLayout()
-        w1.addWidget(QLabel("字幕识别 infer.exe："))
-        self.input_whisper_tool = QLineEdit(self.cfg.whisper_tool_path)
-        self.input_whisper_tool.setPlaceholderText("留空 = 自动查找")
-        w1.addWidget(self.input_whisper_tool, 1)
-        b1 = QPushButton("浏览")
-        b1.clicked.connect(
-            lambda: self._browse(self.input_whisper_tool, "选择 infer.exe", "可执行文件 (*.exe)")
-        )
-        w1.addWidget(b1)
-        ext_lay.addLayout(w1)
-
-        w2 = QHBoxLayout()
-        w2.addWidget(QLabel("画面修复 lada-cli.exe："))
-        self.input_lada_cli = QLineEdit(self.cfg.lada_cli_path)
-        self.input_lada_cli.setPlaceholderText("留空 = 自动查找")
-        w2.addWidget(self.input_lada_cli, 1)
-        b2 = QPushButton("浏览")
-        b2.clicked.connect(
-            lambda: self._browse(self.input_lada_cli, "选择 lada-cli.exe", "可执行文件 (*.exe)")
-        )
-        w2.addWidget(b2)
-        ext_lay.addLayout(w2)
-
-        self.lbl_ext_tools = QLabel()
-        self.lbl_ext_tools.setWordWrap(True)
-        ext_lay.addWidget(self.lbl_ext_tools)
-        layout.addWidget(ext_group)
-
-        # 服务器同步（Jellyfin / Emby 通用：清洗脏前缀标签 + 全库刷新）
-        jf_group = QGroupBox("服务器同步与标签清洗（Jellyfin / Emby）")
-        jf_lay = QVBoxLayout(jf_group)
-        j1 = QHBoxLayout()
-        j1.addWidget(QLabel("服务器地址:"))
-        self.input_jf_server = QLineEdit(self.cfg.jellyfin_server)
-        self.input_jf_server.setPlaceholderText("http://localhost:8096")
-        j1.addWidget(self.input_jf_server, 1)
-        j1.addWidget(QLabel("API Key:"))
-        self.input_jf_key = QLineEdit(self.cfg.jellyfin_api_key)
-        self.input_jf_key.setEchoMode(QLineEdit.Password)
-        self.input_jf_key.setPlaceholderText(
-            "Jellyfin→控制台→高级→API 密钥；Emby→设置→高级→API 密钥"
-        )
-        j1.addWidget(self.input_jf_key, 1)
-        jf_lay.addLayout(j1)
-        j2 = QHBoxLayout()
-        self.btn_jf_test = QPushButton("🔌 测试连接")
-        self.btn_jf_test.clicked.connect(self._test_jellyfin)
-        j2.addWidget(self.btn_jf_test)
-        self.btn_jf_clean = QPushButton("🧹 清洗脏标签 + 全库刷新")
-        self.btn_jf_preview = QPushButton("只读扫描清洗计划")
-        self.btn_jf_preview.clicked.connect(self._scan_jellyfin)
-        j2.addWidget(self.btn_jf_preview)
-        self.btn_jf_clean.setEnabled(False)
-        self.btn_jf_clean.setProperty("cssClass", "accent")
-        self.btn_jf_clean.clicked.connect(self._clean_jellyfin)
-        j2.addWidget(self.btn_jf_clean)
-        self.btn_jf_restore = QPushButton("↩ 恢复上次清洗备份")
-        self.btn_jf_restore.clicked.connect(self._restore_jellyfin)
-        j2.addWidget(self.btn_jf_restore)
-        j2.addStretch()
-        jf_lay.addLayout(j2)
-        self.jf_plan_box = QTextEdit()
-        self.jf_plan_box.setReadOnly(True)
-        self.jf_plan_box.setMaximumHeight(120)
-        self.jf_plan_box.setPlaceholderText("先扫描，再审阅将移除的标签/类型；确认后执行同一计划。")
-        jf_lay.addWidget(self.jf_plan_box)
-        jf_hint = QLabel(
-            "「发行:/片商:/系列:」等是刮削源写进 genres/tags 的脏 token，会以可筛选项出现在服务器侧栏。\n"
-            "清洗前会自动把受影响条目的原始标签备份到 data/（jellyfin_clean_backup_*.json），"
-            "后悔可点「恢复上次清洗备份」一键回滚。请先填地址/Key 并「保存设置」。\n"
-            "Jellyfin 与 Emby 用同一套接口与同一个认证头，填好即可；"
-            "「数据来源」选「服务器 API」时，上面的库数据也从这里取。"
-        )
-        jf_hint.setWordWrap(True)
-        jf_lay.addWidget(jf_hint)
-        layout.addWidget(jf_group)
-
-        # 保存按钮
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
-        save_btn = self.btn_save = QPushButton("💾 保存设置")
-        save_btn.setProperty("cssClass", "accent")
-        save_btn.clicked.connect(self._save)
-        btn_row.addWidget(save_btn)
-
-        reset_btn = QPushButton("恢复默认")
-        reset_btn.clicked.connect(self._reset)
-        btn_row.addWidget(reset_btn)
-        layout.addLayout(btn_row)
-
-        from ui.release_settings import ReleaseSettings
-        release_group = QGroupBox("版本检索：来源、网络与缓存")
-        release_layout = QVBoxLayout(release_group)
-        self.release_settings = ReleaseSettings(self.cfg)
-        release_layout.addWidget(self.release_settings)
-        layout.addWidget(release_group)
+        self._content_layout = layout = QVBoxLayout(content)
+        layout.setContentsMargins(1, 5, 8, 8)
+        layout.setSpacing(10)
+        self._search_terms = {}
+        for name, groups in self._sections.items():
+            self.sections.addTab(name)
+            for group in groups:
+                layout.addWidget(group)
+                # Never index field values, keys, paths or diagnostics.
+                titles = [label.text() for label in group.findChildren(QLabel)
+                          if label.property("cssClass") != "subtitle"]
+                titles += [item.text() for item in group.findChildren(QCheckBox)]
+                titles += [item.text() for item in group.findChildren(QPushButton)]
+                self._search_terms[group] = " ".join([name, group.accessibleName(), *titles]).casefold()
+        self.sections.addTab("全部")
+        self.no_results = message("没有匹配的设置。试试“字幕”“转码”或“账号”。")
+        layout.addWidget(self.no_results)
         layout.addStretch()
-
+        scroll = self._settings_scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
         scroll.setWidget(content)
-
+        self.notice = message()
+        self.notice.setAccessibleName("设置操作结果")
+        self.notice.setObjectName("settings-feedback")
+        self.btn_save = button("保存设置", self._save)
+        self.btn_revert = button("撤销更改", self._revert)
+        self.btn_revert.setEnabled(False)
+        self.btn_scope = button("保存并选择范围", self._save_and_continue,
+                                "保存当前设置，进入库概览选择要分析的媒体库。")
+        self._action_footer = ActionBar(self.btn_save, secondary=(self.btn_revert, self.btn_scope))
+        self._action_footer.set_leading(self.notice)
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.addWidget(scroll)
+        root.setContentsMargins(14, 12, 12, 4)
+        root.setSpacing(7)
+        root.addWidget(header)
+        root.addWidget(self.sections)
+        root.addWidget(scroll, 1)
+        root.addWidget(self._action_footer)
+        self.sections.currentChanged.connect(self._select_section)
+        self.search.textChanged.connect(self._filter_sections)
+        self._select_section(0)
 
         self._refresh_source_hint()
         self._refresh_ext_tools()
         for control in (self.input_db, self.input_jf_server, self.input_jf_key):
             control.textChanged.connect(self._refresh_source_hint)
-        self.input_jf_server.textChanged.connect(self._invalidate_jf_plan)
-        self.input_jf_key.textChanged.connect(self._invalidate_jf_plan)
+        self.input_jf_server.textChanged.connect(self._connection_edited)
+        self.input_jf_key.textChanged.connect(self._connection_edited)
+        self.combo_source.currentIndexChanged.connect(self._refresh_source_hint)
         self.combo_server_kind.currentIndexChanged.connect(self._refresh_source_hint)
         self.combo_user.currentIndexChanged.connect(self._refresh_source_hint)
 
+        self._draft_timer = QTimer(self)
+        self._draft_timer.setSingleShot(True)
+        self._draft_timer.setInterval(60)
+        self._draft_timer.timeout.connect(self._update_dirty)
+        self.search.setToolTip("按功能名称或字段标签筛选，清空后回到当前分类")
+        for field in content.findChildren(QWidget):
+            if isinstance(field, QCheckBox):
+                field.toggled.connect(self._draft_changed)
+            elif isinstance(field, QComboBox):
+                field.currentTextChanged.connect(self._draft_changed)
+            elif isinstance(field, (QSpinBox, QDoubleSpinBox)):
+                field.valueChanged.connect(self._draft_changed)
+            elif isinstance(field, (QTextEdit, QLineEdit)) and not field.isReadOnly():
+                field.textChanged.connect(self._draft_changed)
+
+    def _connections(self):
+        cfg = self.cfg
+        source = Section("媒体库与观看账号")
+        self.combo_source = choice(library_source.SOURCE_CHOICES, library_source.normalize_source(cfg.library_source))
+        self.combo_server_kind = choice(media_server.KIND_CHOICES, media_server.normalize_kind(cfg.server_type))
+        source.field("读取方式", self.combo_source)
+        source.field("服务端类型", self.combo_server_kind)
+        self.input_jf_server = QLineEdit(cfg.jellyfin_server)
+        self.input_jf_server.setPlaceholderText("http://localhost:8096")
+        self.input_jf_key = QLineEdit(cfg.jellyfin_api_key)
+        self.input_jf_key.setEchoMode(QLineEdit.Password)
+        self.input_jf_key.setPlaceholderText("在服务器控制台生成 API 密钥")
+        self.btn_jf_test = button("连接并读取用户", self._test_jellyfin,
+                                  "测试当前填写的连接，成功后读取观看账号。不会自动保存。")
+        source.field("服务器地址", self.input_jf_server)
+        source.field("API Key", self.input_jf_key, self.btn_jf_test)
+        self.combo_user = QComboBox()
+        self.combo_user.addItem("请选择自己的观看账号", "")
+        if cfg.jellyfin_user_id:
+            self.combo_user.addItem(cfg.jellyfin_user_id, cfg.jellyfin_user_id)
+            self.combo_user.setCurrentIndex(1)
+        self.btn_users = button("刷新用户", self._load_users, "只重新读取账号列表")
+        source.field("观看账号", self.combo_user, self.btn_users)
+        self.input_db = QLineEdit(cfg.jellyfin_db_path)
+        self.input_db.setPlaceholderText("留空时检测本机库文件")
+        self.btn_detect_db = button("自动检测", self._detect_library)
+        self.db_row = source.field("数据库文件", self.input_db,
+            button("浏览…", lambda: self._browse(self.input_db, "选择数据库", "SQLite (*.db);;*.*")),
+            self.btn_detect_db)
+        self.input_data = QLineEdit(cfg.jellyfin_data_dir)
+        self.data_row = source.field("本地数据目录", self.input_data,
+            button("浏览…", lambda: self._browse_dir(self.input_data)))
+        self.combo_source.currentIndexChanged.connect(self._source_fields)
+        self._source_fields()
+        self.lbl_source_now = source.add(message())
+        self.input_exclude = QLineEdit(", ".join(cfg.exclude_path_keywords))
+        self.input_exclude.setPlaceholderText("多个关键词用英文逗号分隔")
+        filters = Section("排除规则")
+        filters.field("目录关键词", self.input_exclude)
+        paths = Section("远程路径映射", "服务器路径和本地挂载目录逐行对应。")
+        self.mapping_table = paths.add(QTableWidget(0, 2))
+        self.mapping_table.setHorizontalHeaderLabels(["服务器目录", "本机目录"])
+        self.mapping_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.mapping_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.mapping_table.verticalHeader().hide()
+        self.mapping_table.setFixedHeight(130)
+        advanced = QPushButton("编辑 JSON")
+        advanced.setCheckable(True)
+        paths.actions(button("添加映射", self._add_mapping),
+                      button("选择本机目录…", self._choose_mapping_local),
+                      button("删除选中", self._remove_mappings), advanced)
+        self.input_mappings = paths.add(QTextEdit())
+        self.input_mappings.setMaximumHeight(105)
+        self.input_mappings.setAcceptRichText(False)
+        self.input_mappings.setAccessibleName("路径映射 JSON")
+        self.input_mappings.setPlainText(json.dumps(cfg.library_path_mappings, ensure_ascii=False, indent=2))
+        self.input_mappings.hide()
+        advanced.toggled.connect(self.input_mappings.setVisible)
+        self.mapping_json = advanced
+        self.input_mappings.textChanged.connect(self._import_mapping_json)
+        self.mapping_table.itemChanged.connect(self._export_mapping_json)
+        self._import_mapping_json()
+        self.mapping_section = Disclosure("远程路径映射", paths, expanded=bool(cfg.library_path_mappings))
+        clean = Section("服务器标签清理", "先扫描并核对标签。确认清理后备份原标签并刷新服务器。")
+        self.btn_jf_preview = button("扫描清理计划", self._scan_jellyfin)
+        self.btn_jf_clean = button("审阅并清理…", self._clean_jellyfin)
+        self.btn_jf_clean.setProperty("cssClass", "danger")
+        self.btn_jf_clean.setEnabled(False)
+        self.btn_jf_restore = button("恢复上次备份…", self._restore_jellyfin)
+        clean.actions(self.btn_jf_preview, self.btn_jf_clean, self.btn_jf_restore)
+        self.jf_plan_box = clean.add(QTextEdit())
+        self.jf_plan_box.setReadOnly(True)
+        self.jf_plan_box.setMaximumHeight(130)
+        self.jf_plan_box.setPlaceholderText("扫描后在这里查看受影响的作品和待移除的标签。")
+        self.maintenance = Disclosure("服务器标签清理与恢复", clean)
+        return source, self.mapping_section, Disclosure("排除目录", filters), self.maintenance
+
+    def _source_fields(self):
+        local = self.combo_source.currentData() != "api"
+        self.db_row.setHidden(not local)
+        self.data_row.setHidden(not local)
+
+    def _appearance(self):
+        card = Section("外观与交互", "立即预览，保存后下次启动继续使用。")
+        self.combo_theme = choice([(n, theme.THEMES[n]["name"]) for n in theme.theme_names()], self.cfg.theme)
+        self.combo_theme.currentIndexChanged.connect(self._preview_theme)
+        card.field("界面主题", self.combo_theme)
+        self.reduce_motion = check("减少动态效果", self.cfg.reduce_motion)
+        self.reduce_motion.toggled.connect(self._preview_motion)
+        card.add(self.reduce_motion)
+        keys = Section("常用快捷键")
+        for text, shortcut in (("搜索功能", "Ctrl + K"), ("展开或收起导航", "Ctrl + B"), ("查看任务", "Ctrl + J")):
+            keys.field(text, QLabel(shortcut))
+        return card, keys
+
+    def _analysis(self):
+        cfg = self.cfg
+        rules = Section("评分规则", "两条分数线之间的作品留给你复核。分数只影响建议。")
+        self.spin_th_keep = number(cfg.score_th_keep, 40, 100, " %")
+        self.spin_th_delete = number(cfg.score_th_delete, 5, 50, " %")
+        rules.field("可能喜欢 ≥", self.spin_th_keep)
+        rules.field("建议删除 ≤", self.spin_th_delete)
+        self.combo_engine = choice([("v2", "分组画像与置信度加权 · v2"), ("v1", "基础命中度 · v1")], cfg.engine)
+        self.check_enhance = check("参考相似作品、题材组合和反馈增强匹配", cfg.enhance_match)
+        rules.field("评分引擎", self.combo_engine)
+        rules.add(self.check_enhance)
+        ai = Section("本地 AI", "可用于候选复核与画像报告。关闭时继续使用评分规则。")
+        self.ai_enabled = ai.add(check("启用本地 AI", cfg.ai_enabled))
+        self.input_ai_url = QLineEdit(cfg.ai_base_url)
+        self.input_ai_model = QLineEdit(cfg.ai_model)
+        self.input_ai_key = QLineEdit(cfg.ai_key)
+        self.input_ai_key.setEchoMode(QLineEdit.Password)
+        self.input_ai_key.setPlaceholderText("可选，本地 Ollama 可留空")
+        self.btn_ai_detect = button("检测可用模型", self._detect_models)
+        self.btn_ai_start = button("启动本机 Ollama 并重试", self._start_local_ai)
+        self.ai_status = message("可先检测接口，保存后应用。")
+        self.ai_fields = (
+            ai.field("接口地址", self.input_ai_url),
+            ai.field("API Key", self.input_ai_key),
+            ai.field("模型", self.input_ai_model, self.btn_ai_detect),
+            ai.add(self.ai_status), ai.add(self.btn_ai_start),
+        )
+        self.ai_enabled.toggled.connect(self._sync_ai)
+        self.input_ai_url.textChanged.connect(self._update_ai_start)
+        self._sync_ai()
+        tags = Section("无码检测关键词", "每行一项。")
+        self.keywords_edit = tags.add(QTextEdit())
+        self.keywords_edit.setPlainText("\n".join(cfg.uncensored_keywords))
+        self.keywords_edit.setMaximumHeight(155)
+        return rules, ai, Disclosure("自定义检测关键词", tags)
+
+    def _sync_ai(self):
+        for field in self.ai_fields:
+            field.setHidden(not self.ai_enabled.isChecked())
+        self._update_ai_start()
+
+    def _media_tools(self):
+        cfg = self.cfg
+        tools = Section("工具位置", "可填入程序或所在目录。留空时使用自动查找。")
+        self.input_whisper_tool = QLineEdit(cfg.whisper_tool_path)
+        self.input_lada_cli = QLineEdit(cfg.lada_cli_path)
+        for title, name, field in (("字幕识别", "infer.exe", self.input_whisper_tool),
+                                   ("画面修复", "lada-cli.exe", self.input_lada_cli)):
+            field.setPlaceholderText(name)
+            field.textChanged.connect(self._refresh_ext_tools)
+            browse = button("浏览…", lambda _, f=field, n=name: self._browse(f, "选择 " + n, "程序 (*.exe)"))
+            tools.field(title, field, browse)
+        self.lbl_ext_tools = tools.add(message())
+        self.input_ffmpeg_path = QLineEdit(cfg.merge_ffmpeg_path)
+        self.input_ffmpeg_path.setPlaceholderText("ffmpeg.exe")
+        tools.field("FFmpeg", self.input_ffmpeg_path, button("浏览…", self._browse_ffmpeg),
+                    button("自动检测", self._autodetect_ffmpeg))
+        self.input_ffmpeg_path.editingFinished.connect(self._refresh_tool_status)
+        self.lbl_tool_status = tools.add(message())
+        self._refresh_tool_status()
+        self.btn_doctor = button("环境自检", self._run_doctor, "检查目录、工具与本机编解码能力")
+        tools.actions(self.btn_doctor)
+        self.diagnostic = tools.add(QTextEdit())
+        self.diagnostic.setReadOnly(True)
+        self.diagnostic.setMaximumHeight(112)
+        self.diagnostic.hide()
+
+        yj = Section("映简压缩", "选择命令行程序及其数据文件。原位压缩始终保留备份。")
+        self.input_yj_cli = QLineEdit(cfg.yj_cli)
+        self.input_yj_cli.setPlaceholderText("YingJianCLI.exe")
+        self.input_yj_catalogue = QLineEdit(cfg.yj_catalogue)
+        self.input_yj_catalogue.setPlaceholderText("Data / catalogue.sqlite")
+        yj.field("命令行程序", self.input_yj_cli, button("浏览…", self._browse_yj))
+        yj.field("数据文件", self.input_yj_catalogue, button("浏览…", lambda: self._browse(
+            self.input_yj_catalogue, "选择映简数据文件", "映简数据 (catalogue.sqlite)")))
+        self.yj_status = yj.add(message("首次使用可选择独立的空目录初始化。检测后记得保存设置。"))
+        self.yj_check = button("检查映简", lambda: self._check_yj(False))
+        self.yj_init = button("初始化空目录…", lambda: self._check_yj(True))
+        yj.actions(self.yj_check, self.yj_init)
+        self.yj_section = Disclosure("映简 · 新片入库与单独压缩", yj)
+
+        codec = Section("转码默认值", "自动模式在执行时检测设备。单次任务可在视频修复页调整。")
+        self.input_codec = QComboBox()
+        self.input_hw = QComboBox()
+        self._fill_codec_combo(cfg.ffmpeg_gpu_codec)
+        self._fill_hw_combo(cfg.ffmpeg_hardware_accel)
+        codec.field("GPU 编码器", self.input_codec, button("检测本机能力", self._probe_hardware))
+        codec.field("硬件解码", self.input_hw)
+        self.spin_crf = number(cfg.transcode_crf, 15, 35)
+        codec.field("质量 CRF", self.spin_crf, message("数值越小，通常画质越高，文件越大。"))
+
+        formats = Section("扫描格式", "多个扩展名请用英文逗号分隔。")
+        self.input_subs = QLineEdit(", ".join(cfg.subtitle_extensions))
+        self.input_vids = QLineEdit(", ".join(cfg.video_extensions))
+        self.spin_min = number(cfg.min_video_size_mb, 0, 10240, " MB")
+        formats.field("字幕扩展名", self.input_subs)
+        formats.field("视频扩展名", self.input_vids)
+        formats.field("最小视频大小", self.spin_min)
+
+        replacement = Section("版本替换规则")
+        self.input_marker = QLineEdit(cfg.restored_suffix_marker)
+        replacement.field("修复文件标记", self.input_marker)
+        self.chk_sync_tags = check("替换成功后，同步 NFO 与 Jellyfin 的修复状态标签", cfg.sync_uncensored_tags)
+        self.chk_sync_tags.setToolTip("仅更新状态标签，保留其他类型和标签。关闭后只换文件。")
+        replacement.add(self.chk_sync_tags)
+
+        return (tools, Disclosure("转码与 GPU 默认值", codec), self.yj_section, Disclosure("扫描格式与文件大小", formats),
+                Disclosure("视频版本替换规则", replacement))
+
+    def _browse_yj(self):
+        from pathlib import Path
+        self._browse(self.input_yj_cli, "选择映简命令行程序", "映简 (YingJianCLI.exe)")
+        cli = self.input_yj_cli.text().strip()
+        if cli and not self.input_yj_catalogue.text().strip():
+            self.input_yj_catalogue.setText(str(Path(cli).parent / "Data" / "catalogue.sqlite"))
+
+    def _check_yj(self, initialize):
+        from copy import deepcopy
+        from pathlib import Path
+        from automation.intake_compression import check_tools
+
+        if busy(self, mutating=initialize):
+            self.yj_status.setText("请等当前操作结束后再检查。")
+            return
+        if not self.input_yj_cli.text().strip():
+            self.yj_status.setText("先选择 YingJianCLI.exe。")
+            self.input_yj_cli.setFocus()
+            return
+        if initialize:
+            folder = QFileDialog.getExistingDirectory(self, "选择空目录创建 catalogue.sqlite，不启动压缩")
+            if not folder:
+                return
+            self.input_yj_catalogue.setText(str(Path(folder) / "catalogue.sqlite"))
+        draft = deepcopy(self.cfg)
+        draft.yj_cli = self.input_yj_cli.text().strip()
+        draft.yj_catalogue = self.input_yj_catalogue.text().strip()
+        self.yj_status.setText("正在核对版本和数据目录…")
+        self._service_worker = CallWorker(lambda stop: check_tools(
+            draft, initialize=initialize, cancel=stop, log=lambda _: None))
+        self._service_worker.result.connect(lambda r: self.yj_status.setText(
+            r["message"] + ("。保存更改后生效。" if r.get("ok") else "")))
+        self._service_worker.error.connect(self.yj_status.setText)
+        worker = self._service_worker
+        worker.finished.connect(lambda: self.yj_status.setText("检查已停止，请核对目录。") if worker._stopped else None)
+        if not start_task(self, worker, "初始化映简数据" if initialize else "检查映简", mutating=initialize):
+            self.yj_status.setText("未启动，请先查看任务中心。")
+
+    def open_compression(self):
+        self.open_section("媒体工具")
+        self.yj_section.toggle.setChecked(True)
+        QTimer.singleShot(250, self, lambda: self._settings_scroll.ensureWidgetVisible(self.yj_section))
+
+    def _merge(self):
+        cfg = self.cfg
+        main = Section("合并输出与备份")
+        self.combo_merge_container = choice(
+            [(x, x.upper()) for x in ("mp4", "mkv", "ts", "mov", "avi", "webm")], cfg.merge_output_container)
+        main.field("输出容器", self.combo_merge_container)
+        self.input_merge_backup = QLineEdit(cfg.merge_backup_root)
+        self.input_merge_backup.setPlaceholderText("留空时使用资料库中的 backups 目录")
+        self.input_merge_subfolder = QLineEdit(cfg.merge_original_subfolder)
+        main.field("备份目录", self.input_merge_backup,
+                   button("浏览…", lambda: self._browse_dir(self.input_merge_backup)))
+        main.field("原片子目录", self.input_merge_subfolder)
+        self.lbl_backup_hint = main.add(message())
+        for control in (self.input_merge_backup, self.input_merge_subfolder):
+            control.textChanged.connect(self._refresh_backup_hint)
+        self._refresh_backup_hint()
+        self.check_merge_rename = main.add(check("替换原片时移除文件名中的“合并”标记", cfg.merge_rename_to_number))
+
+        limits = Section("分集限制")
+        self.spin_merge_max_parts = number(cfg.merge_max_parts, 2, 100)
+        self.spin_merge_min_part = number(cfg.merge_min_part_seconds, 0, 600, " 秒", step=.5)
+        self.spin_merge_timeout = number(cfg.merge_timeout_per_file, 60, 86400, " 秒")
+        limits.field("最大分集数", self.spin_merge_max_parts)
+        limits.field("最短分集时长", self.spin_merge_min_part)
+        limits.field("单文件超时", self.spin_merge_timeout)
+        compare = Section("重复分集判定", "这些参数只影响疑似重复分集的抽样比对。")
+        self.spin_merge_dup_frames = number(cfg.merge_dup_frame_count, 1, 30)
+        self.spin_merge_dup_distance = number(cfg.merge_dup_hash_distance, 1, 32)
+        self.spin_merge_dup_sim = number(cfg.merge_dup_sim_threshold, .50, 1., step=.05)
+        compare.field("抽帧数量", self.spin_merge_dup_frames)
+        compare.field("Hamming 距离", self.spin_merge_dup_distance)
+        compare.field("相似度阈值", self.spin_merge_dup_sim)
+        return main, Disclosure("数量、时长与超时", limits), Disclosure("重复分集判定", compare)
+
+    def _release(self):
+        from ui.release_settings import ReleaseSettings
+
+        card = Section("版本检索")
+        self.release_settings = card.add(ReleaseSettings(self.cfg))
+        return (card,)
+
+    def _select_section(self, index):
+        self.search.clear()
+        self._filter_sections("")
+
+    def _filter_sections(self, query):
+        selected = self.sections.tabText(self.sections.currentIndex())
+        words = query.casefold().split()
+        self.sections.setHidden(bool(words))
+        self.btn_scope.setVisible(not words and selected == "连接")
+        found = 0
+        for name, groups in self._sections.items():
+            for group in groups:
+                visible = (all(word in self._search_terms[group] for word in words)
+                           if words else selected in {"全部", name})
+                group.setVisible(visible)
+                found += int(visible)
+        self.no_results.setVisible(not found)
+        self._settings_scroll.verticalScrollBar().setValue(0)
+        self._settings_scroll.horizontalScrollBar().setValue(0)
+
+    def open_section(self, name):
+        self.search.clear()
+        self.sections.setCurrentIndex(list(self._sections).index(name))
+
+    def _draft_changed(self):
+        self._draft_timer.start()
+
+    def _update_dirty(self):
+        if not hasattr(self, "_loaded_fields"):
+            return
+        try:
+            values = self._form_values(validate=False)
+            dirty = self._reset_pending or any(value != self._loaded_fields.get(key)
+                                               for key, value in values.items())
+        except (ValueError, TypeError):
+            dirty = True
+        self.btn_revert.setEnabled(dirty and not busy(self))
+        self.btn_save.setText("保存设置" if not dirty else "保存更改")
+        self.btn_save.setAccessibleDescription("有未保存的修改" if dirty else "")
+        if dirty and self.notice.text().startswith("已保存"):
+            self.notice.clear()
+        if dirty and not self.notice.text():
+            self.notice.setText("有未保存的更改")
+        elif not dirty and self.notice.text() == "有未保存的更改":
+            self.notice.clear()
+
+    def _revert(self):
+        if busy(self):
+            return
+        from dataclasses import asdict
+        self._reset_pending = False
+        self._restore_fields(asdict(self.cfg))
+        self._shared_fields.remember()
+        self._loaded_fields = self._form_values(validate=False)
+        self._update_dirty()
+        self.notice.setText("已撤销未保存的更改")
+
+    def _locate_problem(self, error):
+        # The invalid field may be offscreen, folded or in another category.
+        text = str(error)
+        if isinstance(error, json.JSONDecodeError) or "路径映射" in text:
+            self.open_section("连接")
+            self.mapping_section.toggle.setChecked(True)
+            self.mapping_json.setChecked(True)
+            target = self.input_mappings
+        elif "阈值" in text:
+            self.open_section("分析与 AI")
+            target = self.spin_th_delete
+        else:
+            self.open_section("版本检索")
+            target = self.release_settings.enabled
+        target.setFocus()
+        QTimer.singleShot(260, self, lambda: self._settings_scroll.ensureWidgetVisible(target))
+
+    def _preview_motion(self, checked):
+        self.window().setProperty("reduceMotion", checked)
+
+    def _connection_edited(self):
+        self._connection_revision += 1
+        self._invalidate_jf_plan()
+        self.jf_plan_box.clear()
+        self.notice.clear()
+        if self.input_jf_server.text().strip().rstrip("/") != self.cfg.jellyfin_server.strip().rstrip("/"):
+            # Never offer the old server's users for the new server.
+            self.combo_user.clear()
+            self.combo_user.addItem("连接后选择观看账号", "")
+
     # ── 第三方工具 ──
     def _refresh_ext_tools(self) -> None:
-        """显示**实际解析到的**工具位置（而不是复述输入框内容）。"""
-        from utils import lada_tool, whisper_tool
+        """Do not scan disks while constructing settings or typing paths."""
+        def status(field):
+            return "已填写，尚未验证" if field.text().strip() else "使用时自动查找"
 
-        whisper = whisper_tool.find_infer_exe(self.input_whisper_tool.text().strip())
-        lada = lada_tool.find_lada_cli(self.input_lada_cli.text().strip())
         self.lbl_ext_tools.setText(
-            "实际状态：\n"
-            f"· 字幕识别：{'✅ ' + str(whisper) if whisper else '❌ 未找到（该页会给出下载指引）'}\n"
-            f"· 画面修复：{'✅ ' + str(lada) if lada else '❌ 未找到（该页会给出下载指引）'}"
+            f"字幕识别：{status(self.input_whisper_tool)} · 画面修复：{status(self.input_lada_cli)}\n"
+            "在对应功能页点「自动检测」可查找工具，再检测该版本支持的参数。"
         )
-
-    def _refresh_ext_tools_safe(self) -> None:
-        try:
-            self._refresh_ext_tools()
-        except Exception:  # noqa: BLE001  设置页不该因为探测失败而崩掉
-            pass
 
     # ── 媒体库数据源 ──
     def _refresh_source_hint(self) -> None:
@@ -678,7 +555,7 @@ class SettingsPage(QWidget):
         解析结果（含自动检测出来的路径），而不是复述输入框内容。
         """
         text = library_source.describe(self._pending_config())
-        self.lbl_source_now.setText("当前生效：" + text)
+        self.lbl_source_now.setText("数据来源预览  ·  " + text)
 
     def _pending_config(self):
         """把界面上还没保存的值套到配置**副本**上，用于即时预览来源解析结果。
@@ -723,7 +600,7 @@ class SettingsPage(QWidget):
             lines.append("\n本机还找到其它库文件：")
             lines += [f"· {r['path']}" for r in found[1:6]]
         lines.append("\n点「保存设置」后生效。")
-        QMessageBox.information(self, "自动检测完成", "\n".join(lines))
+        self.lbl_source_now.setText("\n".join(lines))
 
     def _load_users(self):
         if busy(self):
@@ -733,24 +610,44 @@ class SettingsPage(QWidget):
         server = self.input_jf_server.text().strip()
         key = self.input_jf_key.text().strip()
         if not server or not key:
-            QMessageBox.information(self, "填写连接", "请先填写服务器地址和API Key。")
+            self._require_connection(server)
+
             return
+        self.notice.setText("正在读取用户…")
         self._users_worker = CallWorker(lambda cancel: list_users(server, key))
-        self._users_worker.result.connect(self._show_users)
-        self._users_worker.error.connect(
-            lambda message: QMessageBox.warning(self, "读取用户失败", message)
+        revision = self._connection_revision
+        self._users_worker.result.connect(
+            lambda users: self._show_users(users) if revision == self._connection_revision else None
         )
-        start_task(self, self._users_worker, "读取观看用户")
+        self._users_worker.error.connect(
+            lambda message: self.notice.setText("读取用户失败 · " + message)
+        )
+        worker = self._users_worker
+        worker.finished.connect(lambda: self.notice.setText("读取已取消") if worker._stopped else None)
+        if not start_task(self, worker, "读取观看用户"):
+            self.notice.setText("读取未启动，请检查任务中心。")
 
     def _show_users(self, users):
-        selected = self.combo_user.currentData() or self.cfg.jellyfin_user_id
+        if not users:
+            self.notice.setText("没有可选用户，已保留当前选择。")
+            return
+        self.notice.setText(f"已读取 {len(users)} 个用户")
+        selected = self.combo_user.currentData()
+        if not selected and self.input_jf_server.text().strip().rstrip("/") == self.cfg.jellyfin_server.strip().rstrip("/"):
+            selected = self.cfg.jellyfin_user_id
         self.combo_user.clear()
         self.combo_user.addItem("未选择（请选择观看账号）", "")
         for user in users:
             self.combo_user.addItem(
                 user["name"] + ("（管理员）" if user.get("is_admin") else ""), user["id"]
             )
-        self.combo_user.setCurrentIndex(max(0, self.combo_user.findData(selected)))
+        index = self.combo_user.findData(selected)
+        if not selected and len(users) == 1:
+            index = 1
+            self.notice.setText("已选唯一账号，保存后生效")
+        elif index <= 0:
+            self.notice.setText(f"已读取 {len(users)} 个用户，请选择观看账号")
+        self.combo_user.setCurrentIndex(max(0, index))
 
     def _browse(self, target: QLineEdit, title: str, pattern: str = "") -> None:
         if pattern:
@@ -770,24 +667,24 @@ class SettingsPage(QWidget):
         path, _ = QFileDialog.getOpenFileName(self, "选择 ffmpeg 可执行文件", "", pattern)
         if path:
             self.input_ffmpeg_path.setText(path)
-            self._apply_tool_config()
             self._refresh_tool_status()
 
     def _apply_tool_config(self) -> None:
-        """把界面上的 ffmpeg 路径注入探测层，让缓存失效并立即生效。"""
+        """Only commit the path after the settings file was saved successfully."""
         from utils import tools
 
-        tools.configure_tools(self.input_ffmpeg_path.text().strip(), force=True)
+        tools.configure_tools(self.cfg.merge_ffmpeg_path, force=True)
 
     # ── 工具状态 / 环境自检 ──
     def _refresh_tool_status(self) -> None:
-        """显示**实际生效**的路径，而不是配置里写了什么。"""
+        """Preview the resolved locations without changing global tool selection."""
         from utils import tools
 
-        ffmpeg = tools.resolve_tool("ffmpeg", force=True)
-        ffprobe = tools.resolve_tool("ffprobe", force=True)
+        draft = self.input_ffmpeg_path.text().strip()
+        ffmpeg = tools.resolve_tool("ffmpeg", configured_path=draft)
+        ffprobe = tools.resolve_tool("ffprobe", configured_path=draft)
         if ffmpeg:
-            text = f"实际使用: {ffmpeg}"
+            text = f"已定位 FFmpeg：{ffmpeg}"
             if ffprobe:
                 text += f"  |  ffprobe: {ffprobe}"
             else:
@@ -797,47 +694,18 @@ class SettingsPage(QWidget):
                 "⚠️ 未找到 ffmpeg：视频修复 / 转码 / 分集合并的扫描将不可用。\n"
                 "请点「浏览」指定 ffmpeg 可执行文件，或把 ffmpeg 放进程序目录/bin。"
             )
+        if draft != self.cfg.merge_ffmpeg_path:
+            text = "路径预览（未保存） · " + text
         self.lbl_tool_status.setText(text)
 
     def _fill_codec_combo(self, current: str) -> None:
-        self.input_codec.clear()
-        self.input_codec.addItem("自动（推荐：实测本机可用后再用）", "")
-        for name in (
-            "h264_nvenc",
-            "hevc_nvenc",
-            "h264_qsv",
-            "hevc_qsv",
-            "h264_amf",
-            "hevc_amf",
-            "h264_videotoolbox",
-            "h264_vaapi",
-            "libx264",
-            "libx265",
-        ):
-            self.input_codec.addItem(name, name)
-        self._set_combo_value(self.input_codec, current or "")
+        fill_combo(self.input_codec, ENCODERS, current)
 
     def _fill_hw_combo(self, current: str) -> None:
-        self.input_hw.clear()
-        self.input_hw.addItem("自动（推荐）", "")
-        for name in ("cuda", "d3d11va", "dxva2", "qsv", "amf", "vaapi", "videotoolbox", "none"):
-            self.input_hw.addItem(name, name)
-        self._set_combo_value(self.input_hw, current or "")
+        fill_combo(self.input_hw, ACCELERATORS, current)
 
-    @staticmethod
-    def _set_combo_value(combo: QComboBox, value: str) -> None:
-        idx = combo.findData(value)
-        if idx >= 0:
-            combo.setCurrentIndex(idx)
-        else:
-            combo.setEditText(value)
-
-    @staticmethod
-    def _combo_value(combo: QComboBox) -> str:
-        data = combo.currentData()
-        if data is not None and combo.currentText() == combo.itemText(combo.currentIndex()):
-            return str(data)
-        return combo.currentText().strip()
+    _set_combo_value = staticmethod(set_combo_value)
+    _combo_value = staticmethod(combo_value)
 
     def _autodetect_ffmpeg(self) -> None:
         from utils import tools
@@ -852,33 +720,30 @@ class SettingsPage(QWidget):
             )
             return
         self.input_ffmpeg_path.setText(found)
-        self._apply_tool_config()
         self._refresh_tool_status()
-        QMessageBox.information(self, "已找到", f"ffmpeg: {found}")
+        self.notice.setText("已找到 FFmpeg，保存后生效。")
 
     def _probe_hardware(self) -> None:
         from utils import tools
 
-        self._apply_tool_config()
-        ffmpeg = tools.resolve_tool("ffmpeg", force=True)
+        ffmpeg = tools.resolve_tool("ffmpeg", configured_path=self.input_ffmpeg_path.text().strip())
         if not ffmpeg:
             QMessageBox.warning(self, "未找到FFmpeg", "先指定FFmpeg路径。")
             return
         self._background(
             "检测本机编码/解码能力",
-            lambda cancel: tools.probe_hardware(ffmpeg),
+            lambda cancel: tools.probe_hardware(ffmpeg, should_stop=cancel),
             self._show_hardware,
         )
 
     def _run_doctor(self) -> None:
         from config import doctor
 
+        draft = self.input_ffmpeg_path.text().strip()
         self._background(
             "环境自检",
-            lambda cancel: doctor(),
-            lambda info: QMessageBox.information(
-                self, "环境自检", "\n".join(f"{key}: {value}" for key, value in info.items())
-            ),
+            lambda cancel: doctor(ffmpeg_path=draft, should_stop=cancel),
+            lambda info: self._show_diagnostic("\n".join(f"{key}  {value}" for key, value in info.items())),
         )
 
     def _refresh_backup_hint(self) -> None:
@@ -975,11 +840,17 @@ class SettingsPage(QWidget):
 
         server, key = self.input_jf_server.text().strip(), self.input_jf_key.text().strip()
         if not server or not key:
-            QMessageBox.information(self, "填写连接", "先填写服务器地址和API Key。")
+            self._require_connection(server)
             return
         self._jf_scan = JellyfinScanWorker(server, key)
-        self._jf_scan.finished.connect(self._show_jf_plan)
-        start_task(self, self._jf_scan, "扫描服务器标签清洗计划")
+        revision = self._connection_revision
+        self._invalidate_jf_plan()
+        self.jf_plan_box.setPlainText("正在扫描标签…")
+        self._jf_scan.finished.connect(
+            lambda data: self._show_jf_plan(data) if revision == self._connection_revision else None
+        )
+        if not start_task(self, self._jf_scan, "扫描服务器标签清洗计划"):
+            self.jf_plan_box.setPlainText("扫描未启动，请检查任务中心后重试。")
 
     def _show_jf_plan(self, data):
         if data.get("error") or data.get("cancelled"):
@@ -1000,17 +871,41 @@ class SettingsPage(QWidget):
         )
         self.btn_jf_clean.setEnabled(bool(self._jf_plan))
 
+    def _require_connection(self, server):
+        self.notice.setText("请先填写服务器地址和 API Key")
+        (self.input_jf_key if server else self.input_jf_server).setFocus()
+
     def _test_jellyfin(self) -> None:
-        from utils import jellyfin_api
+        from utils import jellyfin_api, library_api
 
         server, key = self.input_jf_server.text().strip(), self.input_jf_key.text().strip()
-        self._background(
-            "测试媒体服务器连接",
-            lambda cancel: jellyfin_api.ping(server, key),
-            lambda result: QMessageBox.information(
-                self, "连接测试", ("连接成功：" if result[0] else "连接失败：") + str(result[1])
-            ),
-        )
+        if not server or not key:
+            self._require_connection(server)
+            return
+        revision = self._connection_revision
+
+        def probe(cancel):
+            ok, detail = jellyfin_api.ping(server, key)
+            if not ok or cancel():
+                return {"ok": False, "message": str(detail)}
+            try:
+                users = library_api.list_users(server, key)
+            except (OSError, ValueError, library_api.LibraryApiError) as exc:
+                return {"ok": False, "connected": True, "message": str(exc)}
+            return {"ok": True, "message": str(detail), "users": users}
+
+        def result(data):
+            if revision != self._connection_revision:
+                return
+            if data["ok"]:
+                self._show_users(data["users"])
+                self.lbl_source_now.setText("连接成功 · " + data["message"])
+            else:
+                self.notice.setText("已连接，读取用户失败" if data.get("connected") else "连接失败，详情见数据来源预览")
+                self.lbl_source_now.setText(data["message"])
+
+        self.notice.setText("正在连接并读取账号…")
+        self._background("连接并读取观看账号", probe, result)
 
     def _clean_jellyfin(self) -> None:
         if busy(self, mutating=True):
@@ -1018,16 +913,14 @@ class SettingsPage(QWidget):
         if not self._jf_plan:
             QMessageBox.information(self, "先审阅清洗计划", "先执行只读扫描，确认具体移除项。")
             return
-        if (
-            QMessageBox.question(
-                self,
-                "确认服务器清洗计划",
-                self.jf_plan_box.toPlainText() + "\n\n确认执行以上计划？原始标签会备份。",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            != QMessageBox.Yes
-        ):
+        from ui.widgets import ScrollableListDialog
+        plan = self._jf_plan
+        if not ScrollableListDialog.ask(
+                self, title="确认服务器清洗计划", headline=f"即将清洗 {len(plan)} 项并刷新媒体库",
+                lines=self.jf_plan_box.toPlainText().splitlines(), notes="执行前备份原始标签。",
+                ok_text="确认清洗"):
+            return
+        if self._jf_plan is not plan or busy(self, mutating=True):
             return
         server = self.input_jf_server.text().strip()
         key = self.input_jf_key.text().strip()
@@ -1043,13 +936,19 @@ class SettingsPage(QWidget):
         self._jf_worker = JellyfinCleanWorker(server, key, dirty_plan=list(self._jf_plan))
         self._jf_worker.log.connect(self._jf_msgs.append)
         self._jf_worker.finished.connect(self._on_jf_done)
-        start_task(self, self._jf_worker)
-        QMessageBox.information(
-            self, "开始清洗", "正在后台清洗脏标签并触发全库刷新，完成后会提示。"
-        )
+        if not start_task(self, self._jf_worker, mutating=True):
+            self.btn_jf_clean.setEnabled(bool(self._jf_plan))
+            return
+        self._invalidate_jf_plan()
+        self.jf_plan_box.setPlainText("正在清洗，请在任务中心查看进度。")
 
     def _on_jf_done(self, data: dict) -> None:
         self._invalidate_jf_plan()
+        self.jf_plan_box.clear()
+        if data.get("cancelled"):
+            QMessageBox.warning(self, "清洗已取消",
+                                f"已清洗 {data.get('cleaned', 0)} 项。请核对已处理的项目后重新扫描。")
+            return
         if data.get("error"):
             QMessageBox.warning(self, "同步失败", data["error"])
             return
@@ -1093,10 +992,17 @@ class SettingsPage(QWidget):
         self._jf_restore = JellyfinRestoreWorker(server, key, backup)
         self._jf_restore.log.connect(self._jf_msgs.append)
         self._jf_restore.finished.connect(self._on_jf_restore_done)
-        start_task(self, self._jf_restore)
+        if not start_task(self, self._jf_restore, mutating=True):
+            self.btn_jf_restore.setEnabled(True)
+            return
+        self._invalidate_jf_plan()
+        self.jf_plan_box.clear()
 
     def _on_jf_restore_done(self, data: dict) -> None:
         self.btn_jf_restore.setEnabled(True)
+        if data.get("cancelled"):
+            QMessageBox.warning(self, "恢复已取消", f"已恢复 {data.get('restored', 0)} 项。")
+            return
         if data.get("error"):
             QMessageBox.warning(self, "恢复失败", data["error"])
             return
@@ -1105,183 +1011,253 @@ class SettingsPage(QWidget):
             self, "恢复完成", f"已恢复 {data['restored']} 条原始标签。\n\n{msgs}"
         )
 
-    def _save(self) -> None:
-        if busy(self):
-            return
-        try:
-            mappings = json.loads(self.input_mappings.toPlainText() or "[]")
-            if not isinstance(mappings, list) or any(
-                not isinstance(row, dict) or not row.get("remote") or not row.get("local")
-                for row in mappings
-            ):
-                raise ValueError("映射必须为remote/local非空的数组")
+    def _form_values(self, *, validate=True):
+        """Read a draft. Comparing form values also avoids writing back clamped widget defaults."""
+        mappings = json.loads(self.input_mappings.toPlainText() or "[]")
+        if validate:
+            if not isinstance(mappings, list):
+                raise ValueError("路径映射应为 JSON 数组。")
+            for index, row in enumerate(mappings, 1):
+                for key, label in (("remote", "服务器目录"), ("local", "本机目录")):
+                    value = row.get(key) if isinstance(row, dict) else None
+                    if not isinstance(value, str) or not value.strip():
+                        raise ValueError(f"路径映射第 {index} 行的{label}必须是非空文本。")
+                    row[key] = value.strip()
             if self.spin_th_delete.value() >= self.spin_th_keep.value():
                 raise ValueError("建议删除阈值必须低于可能喜欢阈值")
-            release_values = self.release_settings.validated_values()
-        except (ValueError, TypeError) as exc:
-            QMessageBox.warning(self, "设置未保存", str(exc))
-            return
-        import copy
-
-        previous_config = copy.deepcopy(vars(self.cfg))
-        for name, value in release_values.items():
-            setattr(self.cfg, name, value)
-        self.cfg.jellyfin_user_id = self.combo_user.currentData() or ""
-        self.cfg.library_path_mappings = mappings
-        self.cfg.merge_ffmpeg_path = self.input_ffmpeg_path.text().strip()
-        self.cfg.library_source = self.combo_source.currentData() or "auto"
-        self.cfg.server_type = self.combo_server_kind.currentData() or "auto"
-        self.cfg.jellyfin_db_path = self.input_db.text()
-        self.cfg.jellyfin_data_dir = self.input_data.text()
-        self.cfg.exclude_path_keywords = [
+        values = (self.release_settings.validated_values() if validate
+                  else self.release_settings.values())
+        values["jellyfin_user_id"] = self.combo_user.currentData() or ""
+        values["library_path_mappings"] = mappings
+        values["merge_ffmpeg_path"] = self.input_ffmpeg_path.text().strip()
+        values["library_source"] = self.combo_source.currentData() or "auto"
+        values["server_type"] = self.combo_server_kind.currentData() or "auto"
+        values["jellyfin_db_path"] = self.input_db.text()
+        values["jellyfin_data_dir"] = self.input_data.text()
+        values["exclude_path_keywords"] = [
             k.strip() for k in self.input_exclude.text().split(",") if k.strip()
         ]
-        self.cfg.score_th_keep = self.spin_th_keep.value()
-        self.cfg.score_th_delete = self.spin_th_delete.value()
-        self.cfg.uncensored_keywords = [
+        values["score_th_keep"] = self.spin_th_keep.value()
+        values["score_th_delete"] = self.spin_th_delete.value()
+        values["uncensored_keywords"] = [
             kw.strip() for kw in self.keywords_edit.toPlainText().split("\n") if kw.strip()
         ]
-        self.cfg.subtitle_extensions = [
+        values["subtitle_extensions"] = [
             e.strip() for e in self.input_subs.text().split(",") if e.strip()
         ]
-        self.cfg.video_extensions = [
+        values["video_extensions"] = [
             e.strip() for e in self.input_vids.text().split(",") if e.strip()
         ]
-        self.cfg.min_video_size_mb = self.spin_min.value()
+        values["min_video_size_mb"] = self.spin_min.value()
         # input_codec / input_hw 是 QComboBox（可编辑），必须取 currentData()
         # 而不是 .text() —— data 为 "" 表示"自动"，文本只是显示。
-        self.cfg.ffmpeg_gpu_codec = self._combo_value(self.input_codec)
-        self.cfg.ffmpeg_hardware_accel = self._combo_value(self.input_hw)
-        self.cfg.transcode_crf = self.spin_crf.value()
-        self.cfg.restored_suffix_marker = self.input_marker.text()
-        self.cfg.sync_uncensored_tags = self.chk_sync_tags.isChecked()
+        values["ffmpeg_gpu_codec"] = self._combo_value(self.input_codec)
+        values["ffmpeg_hardware_accel"] = self._combo_value(self.input_hw)
+        values["transcode_crf"] = self.spin_crf.value()
+        values["restored_suffix_marker"] = self.input_marker.text()
+        values["sync_uncensored_tags"] = self.chk_sync_tags.isChecked()
         # 保存分集合并设置
-        self.cfg.merge_output_container = self.combo_merge_container.currentData() or "mp4"
+        values["merge_output_container"] = self.combo_merge_container.currentData() or "mp4"
         # 留空表示"自动落到数据目录下的 backups/"，不能塞一个本机可能不存在的盘符
-        self.cfg.merge_backup_root = self.input_merge_backup.text().strip()
-        self.cfg.whisper_tool_path = self.input_whisper_tool.text().strip()
-        self.cfg.lada_cli_path = self.input_lada_cli.text().strip()
-        self.cfg.merge_original_subfolder = (
+        values["merge_backup_root"] = self.input_merge_backup.text().strip()
+        values["whisper_tool_path"] = self.input_whisper_tool.text().strip()
+        values["lada_cli_path"] = self.input_lada_cli.text().strip()
+        values["yj_cli"] = self.input_yj_cli.text().strip()
+        values["yj_catalogue"] = self.input_yj_catalogue.text().strip()
+        values["merge_original_subfolder"] = (
             self.input_merge_subfolder.text().strip() or "_merged_originals"
         )
-        self.cfg.merge_rename_to_number = self.check_merge_rename.isChecked()
-        self.cfg.merge_max_parts = self.spin_merge_max_parts.value()
-        self.cfg.merge_min_part_seconds = self.spin_merge_min_part.value()
-        self.cfg.merge_timeout_per_file = self.spin_merge_timeout.value()
-        self.cfg.merge_dup_frame_count = self.spin_merge_dup_frames.value()
-        self.cfg.merge_dup_hash_distance = self.spin_merge_dup_distance.value()
-        self.cfg.merge_dup_sim_threshold = self.spin_merge_dup_sim.value()
+        values["merge_rename_to_number"] = self.check_merge_rename.isChecked()
+        values["merge_max_parts"] = self.spin_merge_max_parts.value()
+        values["merge_min_part_seconds"] = self.spin_merge_min_part.value()
+        values["merge_timeout_per_file"] = self.spin_merge_timeout.value()
+        values["merge_dup_frame_count"] = self.spin_merge_dup_frames.value()
+        values["merge_dup_hash_distance"] = self.spin_merge_dup_distance.value()
+        values["merge_dup_sim_threshold"] = self.spin_merge_dup_sim.value()
         # 保存 阈值 + 增强匹配 + 引擎
-        self.cfg.enhance_match = self.check_enhance.isChecked()
-        self.cfg.engine = self.combo_engine.currentData() or "v2"
+        values["enhance_match"] = self.check_enhance.isChecked()
+        values["engine"] = self.combo_engine.currentData() or "v2"
         # 保存 AI 配置
-        self.cfg.ai_enabled = self.ai_enabled.isChecked()
-        self.cfg.ai_base_url = self.input_ai_url.text().strip()
-        self.cfg.ai_model = self.input_ai_model.text().strip()
-        self.cfg.ai_key = self.input_ai_key.text()
+        values["ai_enabled"] = self.ai_enabled.isChecked()
+        values["ai_base_url"] = self.input_ai_url.text().strip()
+        values["ai_model"] = self.input_ai_model.text().strip()
+        values["ai_key"] = self.input_ai_key.text()
         # 保存 Jellyfin 同步配置
-        self.cfg.jellyfin_server = self.input_jf_server.text().strip()
-        self.cfg.jellyfin_api_key = self.input_jf_key.text().strip()
+        values["jellyfin_server"] = self.input_jf_server.text().strip()
+        values["jellyfin_api_key"] = self.input_jf_key.text().strip()
         # 保存主题
         selected_theme = self.combo_theme.currentData()
         if selected_theme:
-            self.cfg.theme = selected_theme
+            values["theme"] = selected_theme
+        values["reduce_motion"] = self.reduce_motion.isChecked()
+        return values
 
+    def _save_and_continue(self):
+        if self.combo_user.count() > 1 and not self.combo_user.currentData() and self.combo_source.currentData() != "db":
+            self.notice.setText("请选择本次要分析的观看账号")
+            self.combo_user.setFocus()
+            return
+        if self.combo_source.currentData() == "api" and not (
+            self.input_jf_server.text().strip() and self.input_jf_key.text().strip()
+        ):
+            self._require_connection(self.input_jf_server.text().strip())
+            return
+        proceed = getattr(self.window(), "choose_library_scope", None)
+        if self._save() and callable(proceed):
+            proceed()
+
+    def _save(self):
+        if busy(self):
+            return
+        self._sync_external_fields()
         try:
-            self.cfg.save()
-        except (OSError, ValueError) as exc:
-            vars(self.cfg).clear()
-            vars(self.cfg).update(previous_config)
+            values = self._form_values()
+        except (ValueError, TypeError) as exc:
+            self._locate_problem(exc)
             QMessageBox.warning(self, "设置未保存", str(exc))
             return
-        # 保存后立刻让新的 ffmpeg 路径生效（不必重启）
-        self._apply_tool_config()
-        self._refresh_tool_status()
+
+        # Other pages can save independently. Merge only fields the user edited
+        # here. On write failure restore the shared object, retaining the draft.
+        changes = {
+            name: value for name, value in values.items()
+            if (self._reset_pending or value != self._loaded_fields.get(name))
+            and value != getattr(self.cfg, name)
+        }
+        previous = {name: getattr(self.cfg, name) for name in changes}
+        vars(self.cfg).update(changes)
+        try:
+            self.cfg.save()
+        except (OSError, ValueError, TypeError) as exc:
+            vars(self.cfg).update(previous)
+            QMessageBox.warning(self, "设置未保存", str(exc))
+            return
+
+        self._reset_pending = False
+        self._shared_fields.remember()
+        self._loaded_fields = values
+        if "library_path_mappings" in changes:
+            self.input_mappings.setPlainText(json.dumps(
+                values["library_path_mappings"], ensure_ascii=False, indent=2
+            ))
+        if "merge_ffmpeg_path" in changes:
+            self._apply_tool_config()
+            self._refresh_tool_status()
         self._refresh_backup_hint()
         self.config_changed.emit()
-        events.config_changed.emit()
-        QMessageBox.information(self, "成功", "设置已保存！")
+        # Appearance is already previewed on the window. A data refresh would
+        # discard reviewed plans and local tool parameters unrelated to styling.
+        if changes.keys() - {"theme", "reduce_motion"}:
+            events.config_changed.emit()
+        self._update_dirty()
+        self.notice.setText("已保存设置" if changes else "设置已保存，没有新改动")
+        return True
+
+    def _confirm_reset(self):
+        if QMessageBox.question(
+            self, "恢复全部默认值", "将重置所有分类中的设置，包括连接信息和未保存的修改。"
+            "点击「保存设置」后才会写入磁盘。继续吗？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) == QMessageBox.Yes:
+            self._reset()
 
     def _reset(self) -> None:
         if busy(self):
             return
         from config import DEFAULT_CONFIG
 
-        self.combo_user.setCurrentIndex(0)
-        self.input_mappings.setPlainText("[]")
-        theme_idx = self.combo_theme.findData(DEFAULT_CONFIG["theme"])
+        self._reset_pending = True
+        self._restore_fields(DEFAULT_CONFIG)
+        self.notice.setText("已恢复默认值，尚未保存。")
+
+    def _restore_fields(self, values):
+        self.input_mappings.setPlainText(json.dumps(values["library_path_mappings"], ensure_ascii=False, indent=2))
+        self.reduce_motion.setChecked(values["reduce_motion"])
+        theme_idx = self.combo_theme.findData(values["theme"])
         if theme_idx >= 0:
             self.combo_theme.setCurrentIndex(theme_idx)
-        si = self.combo_source.findData(DEFAULT_CONFIG["library_source"])
+        si = self.combo_source.findData(values["library_source"])
         if si >= 0:
             self.combo_source.setCurrentIndex(si)
-        ki = self.combo_server_kind.findData(DEFAULT_CONFIG["server_type"])
+        ki = self.combo_server_kind.findData(values["server_type"])
         if ki >= 0:
             self.combo_server_kind.setCurrentIndex(ki)
-        self.input_db.setText(DEFAULT_CONFIG["jellyfin_db_path"])
-        self.input_data.setText(DEFAULT_CONFIG["jellyfin_data_dir"])
-        self.input_exclude.setText(", ".join(DEFAULT_CONFIG["exclude_path_keywords"]))
-        self.spin_th_keep.setValue(DEFAULT_CONFIG["score_th_keep"])
-        self.spin_th_delete.setValue(DEFAULT_CONFIG["score_th_delete"])
-        self.check_enhance.setChecked(DEFAULT_CONFIG["enhance_match"])
-        ei = self.combo_engine.findData(DEFAULT_CONFIG["engine"])
+        self.input_db.setText(values["jellyfin_db_path"])
+        self.input_data.setText(values["jellyfin_data_dir"])
+        self.input_exclude.setText(", ".join(values["exclude_path_keywords"]))
+        self.spin_th_keep.setValue(values["score_th_keep"])
+        self.spin_th_delete.setValue(values["score_th_delete"])
+        self.check_enhance.setChecked(values["enhance_match"])
+        ei = self.combo_engine.findData(values["engine"])
         if ei >= 0:
             self.combo_engine.setCurrentIndex(ei)
-        self.ai_enabled.setChecked(DEFAULT_CONFIG["ai_enabled"])
-        self.input_ai_url.setText(DEFAULT_CONFIG["ai_base_url"])
-        self.input_ai_model.setText(DEFAULT_CONFIG["ai_model"])
-        self.input_ai_key.setText(DEFAULT_CONFIG["ai_key"])
-        self.keywords_edit.setPlainText("\n".join(DEFAULT_CONFIG["uncensored_keywords"]))
-        self.input_subs.setText(", ".join(DEFAULT_CONFIG["subtitle_extensions"]))
-        self.input_vids.setText(", ".join(DEFAULT_CONFIG["video_extensions"]))
-        self.spin_min.setValue(DEFAULT_CONFIG["min_video_size_mb"])
-        self._set_combo_value(self.input_codec, DEFAULT_CONFIG["ffmpeg_gpu_codec"])
-        self._set_combo_value(self.input_hw, DEFAULT_CONFIG["ffmpeg_hardware_accel"])
-        self.input_ffmpeg_path.setText(DEFAULT_CONFIG["merge_ffmpeg_path"])
-        self.spin_crf.setValue(DEFAULT_CONFIG["transcode_crf"])
-        self.input_marker.setText(DEFAULT_CONFIG["restored_suffix_marker"])
-        self.chk_sync_tags.setChecked(DEFAULT_CONFIG["sync_uncensored_tags"])
+        self.ai_enabled.setChecked(values["ai_enabled"])
+        self.input_ai_url.setText(values["ai_base_url"])
+        self.input_ai_model.setText(values["ai_model"])
+        self.input_ai_key.setText(values["ai_key"])
+        self.keywords_edit.setPlainText("\n".join(values["uncensored_keywords"]))
+        self.input_subs.setText(", ".join(values["subtitle_extensions"]))
+        self.input_vids.setText(", ".join(values["video_extensions"]))
+        self.spin_min.setValue(values["min_video_size_mb"])
+        self._set_combo_value(self.input_codec, values["ffmpeg_gpu_codec"])
+        self._set_combo_value(self.input_hw, values["ffmpeg_hardware_accel"])
+        self.input_ffmpeg_path.setText(values["merge_ffmpeg_path"])
+        self._refresh_tool_status()
+        self.spin_crf.setValue(values["transcode_crf"])
+        self.input_marker.setText(values["restored_suffix_marker"])
+        self.chk_sync_tags.setChecked(values["sync_uncensored_tags"])
         self.combo_merge_container.setCurrentIndex(
-            self.combo_merge_container.findData(DEFAULT_CONFIG["merge_output_container"])
+            self.combo_merge_container.findData(values["merge_output_container"])
         )
-        self.input_merge_backup.setText(DEFAULT_CONFIG["merge_backup_root"])
-        self.input_whisper_tool.setText(DEFAULT_CONFIG["whisper_tool_path"])
-        self.input_lada_cli.setText(DEFAULT_CONFIG["lada_cli_path"])
-        self.input_merge_subfolder.setText(DEFAULT_CONFIG["merge_original_subfolder"])
-        self.check_merge_rename.setChecked(DEFAULT_CONFIG["merge_rename_to_number"])
-        self.spin_merge_max_parts.setValue(DEFAULT_CONFIG["merge_max_parts"])
-        self.spin_merge_min_part.setValue(DEFAULT_CONFIG["merge_min_part_seconds"])
-        self.spin_merge_timeout.setValue(DEFAULT_CONFIG["merge_timeout_per_file"])
-        self.spin_merge_dup_frames.setValue(DEFAULT_CONFIG["merge_dup_frame_count"])
-        self.spin_merge_dup_distance.setValue(DEFAULT_CONFIG["merge_dup_hash_distance"])
-        self.spin_merge_dup_sim.setValue(DEFAULT_CONFIG["merge_dup_sim_threshold"])
-        self.input_jf_server.setText(DEFAULT_CONFIG["jellyfin_server"])
-        self.input_jf_key.setText(DEFAULT_CONFIG["jellyfin_api_key"])
-        # 版本检索那 15 个 release_* 以前不参与「恢复默认」，界面看着干净、
-        # 一保存又把旧值写回去。现在一并恢复（只改控件，等点保存才落盘）。
-        self.release_settings.reset_to_defaults()
-        QMessageBox.information(self, "提示", "已恢复默认设置，点击「保存」生效。")
+        self.input_merge_backup.setText(values["merge_backup_root"])
+        self.input_whisper_tool.setText(values["whisper_tool_path"])
+        self.input_lada_cli.setText(values["lada_cli_path"])
+        self.input_yj_cli.setText(values["yj_cli"])
+        self.input_yj_catalogue.setText(values["yj_catalogue"])
+        self.input_merge_subfolder.setText(values["merge_original_subfolder"])
+        self.check_merge_rename.setChecked(values["merge_rename_to_number"])
+        self.spin_merge_max_parts.setValue(values["merge_max_parts"])
+        self.spin_merge_min_part.setValue(values["merge_min_part_seconds"])
+        self.spin_merge_timeout.setValue(values["merge_timeout_per_file"])
+        self.spin_merge_dup_frames.setValue(values["merge_dup_frame_count"])
+        self.spin_merge_dup_distance.setValue(values["merge_dup_hash_distance"])
+        self.spin_merge_dup_sim.setValue(values["merge_dup_sim_threshold"])
+        self.input_jf_server.setText(values["jellyfin_server"])
+        self.input_jf_key.setText(values["jellyfin_api_key"])
+        set_combo_value(self.combo_user, values["jellyfin_user_id"])
+        for key in self.release_settings.values():
+            self.release_settings._set_one(key, values[key])
 
     def _background(self, title, function, result):
         if busy(self):
             return
         self._service_worker = CallWorker(function)
         self._service_worker.result.connect(result)
-        self._service_worker.error.connect(
-            lambda message: QMessageBox.warning(self, title + "失败", message)
-        )
-        start_task(self, self._service_worker, title)
+        self._service_worker.error.connect(lambda message: self.notice.setText(title + "失败 · " + message))
+        worker = self._service_worker
+        worker.finished.connect(lambda: self.notice.setText(title + "已取消") if worker._stopped else None)
+        if not start_task(self, worker, title):
+            self.notice.setText(title + "未启动，请检查任务中心。")
+
+    def _show_diagnostic(self, text):
+        self.diagnostic.setPlainText(text)
+        self.diagnostic.show()
+        self.notice.setText("检测结果已更新")
+        self._settings_scroll.ensureWidgetVisible(self.diagnostic)
 
     def _show_hardware(self, info):
+        if info.get("cancelled"):
+            return
+        if info.get("error") or not info.get("encoders"):
+            QMessageBox.warning(self, "未验证到可用编码器", info.get("error") or "请核对 FFmpeg 路径。")
+            return
         self._fill_codec_combo(info.get("recommended_encoder", ""))
         self._fill_hw_combo(info.get("recommended_hwaccel", ""))
-        QMessageBox.information(
-            self,
-            "本机实测结果",
+        self._show_diagnostic(
             "可用编码器："
             + ", ".join(info.get("encoders", []))
-            + "\n可用硬解："
-            + ", ".join(info.get("hwaccels", []))
+            + "\n已验证的 H.264 硬解："
+            + (", ".join(info.get("hwaccels", [])) or "无通过项，使用软件解码")
             + "\n点击保存设置后生效。",
         )
 
@@ -1325,6 +1301,9 @@ class SettingsPage(QWidget):
         self._export_mapping_json()
 
     def _remove_mappings(self):
+        if not self.mapping_table.selectedItems():
+            self.notice.setText("请选择要删除的映射行")
+            return
         for row in sorted(
             {item.row() for item in self.mapping_table.selectedItems()}, reverse=True
         ):
@@ -1333,12 +1312,12 @@ class SettingsPage(QWidget):
 
     def _choose_mapping_local(self):
         row = self.mapping_table.currentRow()
-        if row < 0:
-            self._add_mapping()
-            row = self.mapping_table.currentRow()
-        current = self.mapping_table.item(row, 1).text()
+        current = self.mapping_table.item(row, 1).text() if row >= 0 else ""
         path = QFileDialog.getExistingDirectory(self, "选择本机挂载目录", current)
         if path:
+            if row < 0:
+                self._add_mapping()
+                row = self.mapping_table.rowCount() - 1
             self.mapping_table.item(row, 1).setText(path)
 
     def _export_mapping_json(self, *args):

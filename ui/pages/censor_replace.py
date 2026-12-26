@@ -23,7 +23,7 @@ import csv
 import os
 from typing import Optional
 
-from PySide6.QtCore import Qt, Slot, QSignalBlocker
+from PySide6.QtCore import Qt, Slot, QSignalBlocker, QTimer
 from PySide6.QtCore import QMimeData, QUrl
 from PySide6.QtGui import QColor, QDrag, QGuiApplication
 from PySide6.QtWidgets import (
@@ -42,6 +42,8 @@ from ui.censor_release import ReleaseLookupWorker, ReleasePanel
 from ui.services import events, start_task
 from ui.release_columns import COLUMN_FIELDS, COLUMN_WIDTHS, DEFAULT_HIDDEN, make_field_item
 from ui import theme
+from ui.disclosure import Disclosure
+from ui.workflow import ActionMenu, PageHeader
 
 __all__ = ["CensorReplacePage"]
 
@@ -95,6 +97,13 @@ class CensorReplacePage(QWidget):
         self._censor = CensorService(cfg)
         self._release = ReleaseService(cfg)
         self._rows: dict[str, NumberRow] = {}
+        self._row_items = {}
+        self._pending_reports = {}
+        self._report_timer = QTimer(self)
+        self._report_timer.setInterval(45)
+        self._report_timer.setSingleShot(True)
+        self._report_timer.timeout.connect(self._flush_reports)
+        self._closing = False
         self._worker: Optional[ReleaseLookupWorker] = None
         self._refresh_worker = None
         self._refresh_version = 0
@@ -132,7 +141,7 @@ class CensorReplacePage(QWidget):
         self.refresh()
 
     def _run_auto(self):
-        if self._worker is not None and self._worker.isRunning():
+        if self._closing or (self._worker is not None and self._worker.isRunning()):
             return
         numbers = getattr(self, '_auto_numbers', [])
         self._auto_numbers = []
@@ -141,8 +150,9 @@ class CensorReplacePage(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self._reload_review()
-        self.refresh()
+        # A handoff can already be loading this exact list before navigation.
+        if self._refresh_worker is None:
+            self.refresh()
 
     # ── 界面 ──
     def _setup_ui(self) -> None:
@@ -150,60 +160,41 @@ class CensorReplacePage(QWidget):
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(7)
 
-        toolbar = QHBoxLayout()
-        title = QLabel("替换版本检索")
-        title.setProperty("cssClass", "page-title")
-        toolbar.addWidget(title)
-        toolbar.addStretch()
         self.btn_refresh = QPushButton("刷新清单")
         self.btn_refresh.setToolTip("重新读库里「已确认需替换」的记录")
         self.btn_refresh.clicked.connect(self.refresh)
-        toolbar.addWidget(self.btn_refresh)
         self.btn_lookup_new = QPushButton("查询未查")
         self.btn_lookup_new.setToolTip("只查还没有结果或结果已过期的番号")
         self.btn_lookup_new.setProperty("cssClass", "accent")
         self.btn_lookup_new.clicked.connect(lambda: self._lookup(force=False))
-        toolbar.addWidget(self.btn_lookup_new)
         self.btn_send_replace = QPushButton("送去替换")
         self.btn_send_replace.setToolTip(
             "把选中作品的原始文件交给「视频版本管理」；只传数据，替换在那边做")
         self.btn_send_replace.clicked.connect(self._send_selected_to_versions)
-        toolbar.addWidget(self.btn_send_replace)
         self.btn_focus_clear = QPushButton("显示全部")
         self.btn_focus_clear.setToolTip("清除「只处理检查页送来的这些」限定")
         self.btn_focus_clear.clicked.connect(self._clear_focus)
         self.btn_focus_clear.setVisible(False)
-        toolbar.addWidget(self.btn_focus_clear)
         self.btn_lookup_all = QPushButton("全部重查")
         self.btn_lookup_all.setToolTip("忽略缓存，重查当前筛选范围内的番号")
         self.btn_lookup_all.clicked.connect(lambda: self._lookup(force=True))
-        toolbar.addWidget(self.btn_lookup_all)
         retry = QPushButton("重试失败")
         retry.clicked.connect(self._retry)
-        toolbar.addWidget(retry)
         self.btn_stop = QPushButton("停止")
-        self.btn_stop.setEnabled(False)
+        self._set_can_stop(False)
         self.btn_stop.clicked.connect(self._stop)
-        toolbar.addWidget(self.btn_stop)
         self.btn_export = QPushButton("导出清单")
         self.btn_export.setToolTip("把番号与检索结果导出为 CSV，方便在别处反复检索")
         self.btn_export.clicked.connect(self._export)
-        toolbar.addWidget(self.btn_export)
         settings = QPushButton("设置…")
         settings.clicked.connect(self._settings)
-        toolbar.addWidget(settings)
-        more = QPushButton('更多')
-        menu = QMenu(more)
-        for button in (self.btn_refresh, self.btn_lookup_all, retry, self.btn_export, settings):
-            toolbar.removeWidget(button)
-            button.hide()
-            menu.addAction(button.text(), button.click)
-        more.setMenu(menu)
-        toolbar.addWidget(more)
-        selected = QPushButton('查询选中')
-        selected.clicked.connect(self._lookup_selected)
-        toolbar.insertWidget(2, selected)
-        layout.addLayout(toolbar)
+        self.more = ActionMenu("更多", [self.btn_refresh, retry, self.btn_lookup_all,
+                                        None, self.btn_export, settings])
+        self.btn_selected = QPushButton('查询选中')
+        self.btn_selected.clicked.connect(self._lookup_selected)
+        layout.addWidget(PageHeader("替换版本检索", actions=(
+            self.btn_selected, self.btn_lookup_new, self.btn_stop, self.more,
+        )))
 
         self.lbl_summary = QLabel("正在读取已确认需替换的记录…")
         self.lbl_summary.setWordWrap(True)
@@ -227,6 +218,11 @@ class CensorReplacePage(QWidget):
         self.state_filter.setCurrentIndex(0)
         self.state_filter.currentIndexChanged.connect(self._filter)
         filter_row.addWidget(self.state_filter)
+        filter_row.addWidget(self.btn_focus_clear)
+        self.btn_clear_filters = QPushButton('清除筛选')
+        self.btn_clear_filters.setProperty("taskInteractive", True)
+        self.btn_clear_filters.clicked.connect(self._clear_filters)
+        filter_row.addWidget(self.btn_clear_filters)
         layout.addLayout(filter_row)
 
         # 第二行筛选：喜欢 / 播放状态（复用检查页的 Jellyfin 快照，不另做一套口径）
@@ -248,9 +244,6 @@ class CensorReplacePage(QWidget):
         self.combo_playback.setCurrentIndex(0)
         self.combo_playback.currentIndexChanged.connect(self._filter)
         library_row.addWidget(self.combo_playback)
-        self.btn_clear_filters = QPushButton('清除筛选')
-        self.btn_clear_filters.clicked.connect(self._clear_filters)
-        library_row.addWidget(self.btn_clear_filters)
         self.btn_columns = QPushButton('显示列')
         self.btn_columns.setProperty('taskInteractive', True)
         library_row.addWidget(self.btn_columns)
@@ -260,11 +253,18 @@ class CensorReplacePage(QWidget):
         library_row.addStretch()
         self.lbl_filter_note = QLabel('')
         self.lbl_filter_note.setProperty('cssClass', 'muted-label')
-        library_row.addWidget(self.lbl_filter_note)
-        layout.addLayout(library_row)
+        self.lbl_filter_note.setWordWrap(True)
+        filters = QWidget()
+        controls = QVBoxLayout(filters)
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.addLayout(library_row)
+        controls.addWidget(self.lbl_filter_note)
         self.filter_bar = ReleaseFilterBar(self)
         self.filter_bar.changed.connect(self._conditions_changed)
-        layout.addWidget(self.filter_bar)
+        controls.addWidget(self.filter_bar)
+        self.advanced = Disclosure("观看状态与组合条件", filters)
+        self.advanced.toggle.setProperty("taskInteractive", True)
+        layout.addWidget(self.advanced)
         self.lbl_active_filters = QLabel()
         self.lbl_active_filters.setWordWrap(True)
         self.lbl_active_filters.setProperty("cssClass", "muted-label")
@@ -313,9 +313,13 @@ class CensorReplacePage(QWidget):
         self.files.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.files.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         right_lay.addWidget(self.files, 1)
-        local = QPushButton("导入新版本…")
-        local.clicked.connect(self._import_candidate)
-        right_lay.addWidget(local)
+        self.btn_import_local = QPushButton("导入新版本…")
+        self.btn_import_local.setToolTip("选中一个或多个作品，按完整编号批量配对本地新版本。")
+        self.btn_import_local.clicked.connect(self._import_candidate)
+        transfer = QHBoxLayout()
+        transfer.addWidget(self.btn_import_local)
+        transfer.addWidget(self.btn_send_replace)
+        right_lay.addLayout(transfer)
         body.addWidget(right)
         body.setSizes([580, 420])
         layout.addWidget(body, 1)
@@ -348,10 +352,16 @@ class CensorReplacePage(QWidget):
         self._save_filters()
         self._filter()
         self.btn_columns.setMenu(self.workspace.menu(self.btn_columns, columns_only=True))
-        menu.addMenu(self.workspace.menu(more)).setText('工作区布局与偏好')
+        self.more.menu().addMenu(self.workspace.menu(self.more)).setText('工作区布局与偏好')
+        if self._rules or self.filter_bar.error.text():
+            self.advanced.toggle.setChecked(True)
+
+    def _set_can_stop(self, enabled):
+        self.btn_stop.setEnabled(enabled)
+        self.btn_stop.setVisible(enabled)
 
     # ── 数据 ──
-    def receive_requests(self, paths) -> None:
+    def receive_requests(self, paths):
         """接收检查页送来的作品，**只查这些**。
 
         为什么不在本页重做"喜欢/结论"筛选：检查页已经有这些筛选，而且带
@@ -368,8 +378,12 @@ class CensorReplacePage(QWidget):
                 key = normalize_number(getattr(item, 'number', '') or '')
                 if key:
                     numbers.add(key)
-        except Exception:  # noqa: BLE001 - 读库失败就退回全量，不挡流程
-            numbers = set()
+        except Exception as exc:
+            self.lbl_summary.setText(f"未能读取选定文件的编号，未开始检索。{exc}")
+            return False
+        if not numbers:
+            self.lbl_summary.setText("选定文件没有可检索的编号，未开始检索。")
+            return False
         self._focus_numbers = numbers
         self.btn_focus_clear.setVisible(bool(numbers))
         self._pending_focus_lookup = bool(numbers)
@@ -408,13 +422,16 @@ class CensorReplacePage(QWidget):
             self.lbl_summary.setText('先在清单里选中要替换的作品（可多选）')
             return
         from ui.services import events
-        events.media_upgrade_requested.emit(list(dict.fromkeys(paths)))
+        unique = list(dict.fromkeys(paths))
         self.lbl_summary.setText(
-            f'已把 {len(paths)} 个原始文件交给「视频版本管理」；'
-            '在那边加入新版本、预览配对后再执行替换')
+            f'申请把 {len(unique)} 个原始文件交给「视频版本管理」。'
+            '接收后请在目标页面加入新版本并预览配对。')
+        events.media_upgrade_requested.emit(unique)
 
     def refresh(self) -> None:
         """从库里重建清单：已确认需替换 → 按作品编号聚合。"""
+        if self._closing:
+            return
         self._reload_review()
         self._refresh_version += 1
         if self._refresh_worker is not None:
@@ -470,7 +487,7 @@ class CensorReplacePage(QWidget):
         return grouped
 
     def _accept_refresh(self, version, grouped):
-        if version != self._refresh_version:
+        if self._closing or version != self._refresh_version:
             return
         # Preserve reports delivered while the list query was running.
         for key, row in grouped.items():
@@ -487,7 +504,7 @@ class CensorReplacePage(QWidget):
         from censor.releases.transport import offline
         if self._pending_focus_lookup:
             self._pending_focus_lookup = False
-            if self._focus_numbers:
+            if self._focus_numbers and self.cfg.release_enabled and not offline():
                 # 用户在检查页挑好后才送过来，意思很明确：现在就查这些
                 self._lookup(force=False)
                 return
@@ -506,11 +523,11 @@ class CensorReplacePage(QWidget):
 
     def _fill_table(self) -> None:
         selected = self._current_key
+        self._row_items.clear()
         self.table.setSortingEnabled(False)
         self.table.setRowCount(0)
-        for row in sorted(self._rows.values(), key=lambda r: r.key):
-            index = self.table.rowCount()
-            self.table.insertRow(index)
+        self.table.setRowCount(len(self._rows))
+        for index, row in enumerate(sorted(self._rows.values(), key=lambda r: r.key)):
             self._write_row_cells(index, row)
         self.table.setSortingEnabled(True)
         self._filter()
@@ -546,7 +563,9 @@ class CensorReplacePage(QWidget):
         text = (
             f"{len(rows)} 部 · 已查 {checked} · 待查 {counts['todo']}"
             f" · 有 {counts['confirmed']} · 疑似 {counts['likely']} · 未见 {counts['none']}"
-            + (" · 只查送来的这部份" if self._focus_numbers else ""))
+            + (" · 仅检索检查页送来的作品" if self._focus_numbers else ""))
+        if not rows:
+            text = "待替换 0 部。请先在「视频像素化检测」中人工确认。"
         # 筛选后让人一眼看到"现在还剩几部"，而不是只看到总数
         visible = sum(1 for i in range(self.table.rowCount()) if not self.table.isRowHidden(i))
         if visible != len(rows):
@@ -563,6 +582,10 @@ class CensorReplacePage(QWidget):
         indexes = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
         indexes = [i for i in indexes if not self.table.isRowHidden(i.row())]
         if not indexes:
+            self._current_key = ""
+            self.panel.clear()
+            self.files.setRowCount(0)
+            self.lbl_detail.setText("选择一个作品查看候选与文件")
             return
         item = self.table.item(indexes[0].row(), 0)
         key = item.data(Qt.UserRole) if item else None
@@ -610,8 +633,9 @@ class CensorReplacePage(QWidget):
             item = self.table.item(index, 0)
             row = self._rows.get(item.data(Qt.UserRole)) if item else None
             show = row is not None and query.matches(row, ctx)
-            self.table.setRowHidden(index, not show)
-            if not show:
+            if self.table.isRowHidden(index) == show:
+                self.table.setRowHidden(index, not show)
+            if not show and item and item.isSelected():
                 for col in range(self.table.columnCount()):
                     cell = self.table.item(index, col)
                     if cell:
@@ -733,6 +757,8 @@ class CensorReplacePage(QWidget):
                 item.setForeground(QColor(theme.color(_STATE_TOKEN.get(row.state_key, 'text_primary'))))
             self.table.setItem(index, col, item)
             item.setSelected(selected)
+            if col == 0:
+                self._row_items[row.key] = item
 
     def _review_of(self, path: str) -> dict:
         if not self._review_items:
@@ -805,11 +831,15 @@ class CensorReplacePage(QWidget):
             self._column_values.get(field), self._column_labels(field), self)
         menu.applied.connect(lambda values: self._set_column_values(field, values))
         menu.addSeparator()
-        menu.addAction('编辑比较条件…', lambda: self.filter_bar.select_field(field))
+        menu.addAction('编辑比较条件…', lambda: self._edit_condition(field))
         menu.addAction('升序排列', lambda: self.table.sortItems(col, Qt.AscendingOrder))
         menu.addAction('降序排列', lambda: self.table.sortItems(col, Qt.DescendingOrder))
         menu.exec(header.mapToGlobal(pos))
         menu.deleteLater()
+
+    def _edit_condition(self, field):
+        self.advanced.toggle.setChecked(True)
+        self.filter_bar.select_field(field)
 
     def _column_labels(self, field):
         spec = FIELDS[field]
@@ -830,7 +860,8 @@ class CensorReplacePage(QWidget):
             parts.append(f'仅选中范围 {len(self._only_keys)} 部')
         if self._rules:
             parts.append(f'页内条件 {len(self._rules)} 条（{self._logic.upper()}）')
-        self.lbl_active_filters.setText('；'.join(parts) if parts else '未设置筛选 · 点击表头 ▾ 选择取值，上方可添加比较条件')
+        self.lbl_active_filters.setText('；'.join(parts))
+        self.lbl_active_filters.setVisible(bool(parts))
         for col, field in enumerate(_COLUMN_FIELDS):
             active = field in self._column_values or any(r.field == field for r in self._rules)
             self.table.horizontalHeaderItem(col).setText(_COLUMNS[col] + (' ●' if active else ''))
@@ -962,11 +993,12 @@ class CensorReplacePage(QWidget):
         self.lbl_summary.setText(f'只显示选中的 {len(self._only_keys)} 个（点「清除筛选」恢复）')
 
     def _lookup_selected(self):
-        indexes = self.table.selectionModel().selectedRows()
-        numbers = [self._rows[self.table.item(index.row(), 0).data(Qt.UserRole)].number
-                   for index in indexes if not self.table.isRowHidden(index.row())]
+        rows = self._selected_rows()
+        numbers = [row.number for row in rows if row.searchable and self._in_focus(row)]
         if numbers:
             self._lookup(force=True, numbers=numbers)
+        elif rows:
+            self.lbl_summary.setText("所选作品缺少编号或不在当前检索范围内。")
         else:
             self.lbl_summary.setText('先选择一个或多个作品')
 
@@ -992,17 +1024,16 @@ class CensorReplacePage(QWidget):
             from ui.supjav_browser import prepare_supjav_session
 
             prepare_supjav_session()
-            return "Supjav 站内：浏览器会话就绪"
+            return "Supjav 站内：已注册浏览器会话，等待实际请求"
         except Exception as exc:  # noqa: BLE001 - 会话不可用要如实说，但不挡检索
             return f"Supjav 站内：浏览器会话不可用（{exc}）"
 
     def _lookup(self, *, force: bool, numbers: Optional[list[str]] = None) -> None:
+        if self._closing:
+            return
         if self._worker is not None and self._worker.isRunning():
             self.lbl_summary.setText("检索进行中，先等它结束或点「停止」")
             return
-        channel = self._ensure_supjav_channel()
-        if channel:
-            self.lbl_summary.setText(channel)
         targets = numbers
         if targets is None:
             self._prepare_lookup(force)
@@ -1012,22 +1043,29 @@ class CensorReplacePage(QWidget):
             self.lbl_summary.setText(
                 "没有需要检索的番号" if force else "都已查过 —— 要重查请用「全部重查」")
             return
+        channel = self._ensure_supjav_channel()
+        if channel:
+            self.lbl_summary.setText(channel)
         worker = ReleaseLookupWorker(
             self._release, targets,
             ttl_days=float(self.cfg.release_cache_days), force=force, parent=self)
-        worker.report_ready.connect(self._on_report)
+        worker.report_ready.connect(self._queue_report)
+        if hasattr(worker, "limit_delivery"):
+            worker.limit_delivery()
+        if hasattr(worker, "setProperty"):
+            worker.setProperty("taskAutoDelete", True)
         worker.progressed.connect(self._on_progress)
         worker.logged.connect(lambda text: self.lbl_summary.setText(text))
         worker.all_done.connect(self._on_done)
         worker.finished.connect(lambda: self._lookup_finished(worker))
         self._worker = worker
-        self.btn_stop.setEnabled(True)
+        self._set_can_stop(True)
         self.btn_lookup_new.setEnabled(False)
         self.btn_lookup_all.setEnabled(False)
         self.lbl_summary.setText(f"正在检索 {len(targets)} 个番号…")
         if not start_task(self, worker, "替换版本检索", mutating=False):
             self._worker = None
-            self.btn_stop.setEnabled(False)
+            self._set_can_stop(False)
             self.btn_lookup_new.setEnabled(True)
             self.btn_lookup_all.setEnabled(True)
 
@@ -1041,6 +1079,9 @@ class CensorReplacePage(QWidget):
         if force:
             self._lookup(force=True, numbers=numbers)
             return
+        if not numbers:
+            self.lbl_summary.setText("当前范围没有可检索的作品，请检查筛选条件或作品编号。")
+            return
         service = copy(self._release)
         service.cfg = deepcopy(self.cfg)
         def prepare(stopped):
@@ -1050,30 +1091,40 @@ class CensorReplacePage(QWidget):
         worker.setParent(TaskManager.instance())
         worker.setProperty('taskAutoDelete', True)
         worker.request_config = {k: deepcopy(v) for k, v in vars(self.cfg).items() if k.startswith('release_')}
+        worker.request_scope = (deepcopy(self._query()), frozenset(self._focus_numbers), self._refresh_version)
         self._lookup_prepare = worker
         worker.result.connect(self._lookup_prepared)
         worker.finished.connect(self._lookup_prepare_finished)
         worker.error.connect(self._refresh_error)
         self.lbl_summary.setText('后台校验检索缓存与待办…')
-        start_task(self, worker, '校验检索缓存与待办')
+        self._set_can_stop(start_task(self, worker, '校验检索缓存与待办'))
 
     @Slot()
     def _lookup_prepare_finished(self):
         if getattr(self, '_lookup_prepare', None) is self.sender():
             self._lookup_prepare = None
+            if self._worker is None:
+                self._set_can_stop(False)
 
     @Slot(object)
     def _lookup_prepared(self, targets):
         worker = self.sender()
+        if self._closing or worker._stopped or worker is not self._lookup_prepare:
+            return
         if worker.request_config != {k: v for k, v in vars(self.cfg).items() if k.startswith('release_')}:
             self.lbl_summary.setText('检索设置已变化，请重新开始')
+            return
+        if worker.request_scope != (self._query(), frozenset(self._focus_numbers), self._refresh_version):
+            self.lbl_summary.setText("筛选或清单已变化，未启动旧范围的检索。请重新查询。")
             return
         self._lookup(force=False, numbers=targets)
 
     def _lookup_finished(self, worker):
         if self._worker is worker:
             self._worker = None
-        from PySide6.QtCore import QTimer
+        if self._closing or getattr(worker, "_stopped", False):
+            self._auto_numbers = []
+            return
         if getattr(self, '_auto_numbers', []):
             QTimer.singleShot(60, self, self._run_auto)
 
@@ -1089,12 +1140,51 @@ class CensorReplacePage(QWidget):
         if not row.searchable:
             self.lbl_summary.setText("这一行没有番号，无法按番号检索")
             return
+        if not self._in_focus(row):
+            self.lbl_summary.setText("该作品不在检查页送来的范围内，点「显示全部」可解除限定。")
+            return
         self._lookup(force=True, numbers=[row.number])
 
     def _stop(self) -> None:
+        self._auto_numbers = []
+        self._pending_focus_lookup = False
+        pending = getattr(self, "_lookup_prepare", None)
+        if pending is not None:
+            pending.stop()
+            self.lbl_summary.setText("已取消检索准备。")
+            self._set_can_stop(False)
         if self._worker is not None and self._worker.isRunning():
             self._worker.stop()
             self.lbl_summary.setText("已请求停止，当前番号查完就停")
+
+    @Slot(object)
+    def _queue_report(self, report):
+        worker = self.sender()
+        gate = getattr(worker, "delivery_gate", None)
+        if gate is not None:
+            gate.release()
+        if self._closing or worker is None or worker is not self._worker:
+            return
+        key = normalize_number(report.number)
+        if key not in self._rows:
+            return
+        # Coalesce cache bursts. Keep the model current even if a separate
+        # database refresh completes before the next display frame.
+        self._rows[key].report = report
+        self._pending_reports[key] = report
+        if len(self._pending_reports) >= 64:
+            self._flush_reports()
+        elif not self._report_timer.isActive():
+            self._report_timer.start()
+
+    def _flush_reports(self):
+        self._report_timer.stop()
+        pending, self._pending_reports = self._pending_reports, {}
+        if not pending or self._closing:
+            return
+        self._update_rows([self._rows[key] for key in pending if key in self._rows])
+        if self._current_key in pending:
+            self._on_row_selected()
 
     def _on_report(self, report: ReleaseReport) -> None:
         key = normalize_number(report.number)
@@ -1111,25 +1201,32 @@ class CensorReplacePage(QWidget):
 
     def _update_row_cells(self, row: NumberRow) -> None:
         """Every column uses the same field projection, including user-state cells."""
-        for index in range(self.table.rowCount()):
-            item = self.table.item(index, 0)
-            if item and item.data(Qt.UserRole) == row.key:
-                sorting = self.table.isSortingEnabled()
-                self.table.setSortingEnabled(False)
-                with QSignalBlocker(self.table):
-                    self._write_row_cells(index, row)
-                self.table.setSortingEnabled(sorting)
-                self._filter()
-                return
+        self._update_rows([row])
+
+    def _update_rows(self, rows):
+        from shiboken6 import isValid
+        sorting = self.table.isSortingEnabled()
+        self.table.setSortingEnabled(False)
+        try:
+            with QSignalBlocker(self.table):
+                for row in rows:
+                    item = self._row_items.get(row.key)
+                    if item is not None and isValid(item) and item.row() >= 0:
+                        self._write_row_cells(item.row(), row)
+        finally:
+            self.table.setSortingEnabled(sorting)
+        self._filter()
 
     def _on_progress(self, done: int, total: int) -> None:
         self.lbl_summary.setText(f"正在检索 {done}/{total} 个番号…")
 
     def _on_done(self, count: int) -> None:
-        self.btn_stop.setEnabled(False)
+        self._flush_reports()
+        if self._closing:
+            return
+        self._set_can_stop(False)
         self.btn_lookup_new.setEnabled(True)
         self.btn_lookup_all.setEnabled(True)
-        self._fill_table()
         self._update_summary()
         stats = getattr(self._worker, 'stats', {})
         self.lbl_summary.setText(self.lbl_summary.text() +
@@ -1138,14 +1235,20 @@ class CensorReplacePage(QWidget):
 
     # ── 导出 ──
     def _import_candidate(self):
-        row = self._rows.get(self._current_key)
-        if row is None:
-            self.lbl_detail.setText("先选择一个作品，再导入它的本地候选视频")
+        def originals():
+            return list(dict.fromkeys(path for row in self._selected_rows() for path in row.paths))
+
+        selected = originals()
+        if not selected:
+            self.lbl_detail.setText("请先选中要配对的作品，可多选。")
             return
         paths, _ = QFileDialog.getOpenFileNames(self, "选择已下载候选", "",
             "视频文件 (" + " ".join("*" + ext for ext in self.cfg.video_extensions) + ")")
         if paths:
-            events.replacement_ready.emit(paths, list(row.paths))
+            if selected != originals():
+                self.lbl_summary.setText("清单或选中作品已变化，请重新选择。")
+                return
+            events.replacement_ready.emit(paths, selected)
 
     def _export(self) -> None:
         rows = self._visible_rows()
@@ -1183,11 +1286,22 @@ class CensorReplacePage(QWidget):
         self.refresh()
 
     def apply_theme(self):
-        for row in self._rows.values():
-            self._update_row_cells(row)
+        # Theme changes do not change sort keys, search predicates or identity.
+        col = _COLUMN_FIELDS.index("state")
+        for index in range(self.table.rowCount()):
+            item = self.table.item(index, 0)
+            row = self._rows.get(item.data(Qt.UserRole)) if item else None
+            cell = self.table.item(index, col)
+            if row and cell:
+                cell.setForeground(QColor(theme.color(_STATE_TOKEN.get(row.state_key, "text_primary"))))
 
     def shutdown(self) -> None:
         from shiboken6 import isValid
+        self._closing = True
+        self._report_timer.stop()
+        self._pending_reports.clear()
+        self._auto_numbers = []
+        self._pending_focus_lookup = False
         self.workspace.save()
         self._refresh_version += 1
         self._refresh_dirty = False

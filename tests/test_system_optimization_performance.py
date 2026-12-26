@@ -107,6 +107,7 @@ def test_replacement_list_identity_checks_run_off_gui(qapp, qtbot, monkeypatch):
     import time
     from config import ToolkitConfig
     from ui.pages.censor_replace import CensorReplacePage
+    from ui.services import busy
     page = CensorReplacePage(ToolkitConfig(release_auto_lookup=False))
     qtbot.addWidget(page)
     if getattr(page, '_refresh_worker', None):
@@ -124,5 +125,6 @@ def test_replacement_list_identity_checks_run_off_gui(qapp, qtbot, monkeypatch):
     release.set()
     if getattr(page, '_refresh_worker', None):
         qtbot.waitUntil(lambda: page._refresh_worker is None or not page._refresh_worker.isRunning(), timeout=4000)
+    qtbot.waitUntil(lambda: not busy(page._refresh_owner), timeout=4000)
     assert elapsed < .5
     assert threads and all(t != threading.get_ident() for t in threads)

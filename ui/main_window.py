@@ -3,21 +3,22 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+import sys
 
 from PySide6.QtWidgets import (
     QScrollArea,
     QMainWindow,
+    QMessageBox,
     QWidget,
     QHBoxLayout,
     QVBoxLayout,
-    QStackedWidget,
     QPushButton,
     QLabel,
     QFrame,
-    QMessageBox,
+    QToolButton,
     QSizePolicy,
 )
-from PySide6.QtCore import Qt, QFileInfo, QTimer
+from PySide6.QtCore import Qt, QFileInfo, QTimer, QEasingCurve, QVariantAnimation
 from ui.services import (
     events,
     TaskManager,
@@ -27,91 +28,24 @@ from ui.services import (
     state_context,
     busy,
 )
-from ui.layout import compact_forms, dock_actions, collapse_advanced
+from ui.layout import dock_actions, wrap_descriptions
 
 from config import ToolkitConfig
 from ui import theme
 from ui.styles import build_stylesheet, SIDEBAR_WIDTH
-from utils.fonts import ui_font
+from PySide6.QtGui import QColor, QKeySequence, QPalette, QShortcut
+from ui.navigation import NavigationRail, NavigationSearch, PageStack, RailToggle, SidebarButton
+from ui.glass import ButtonFeedback, Workspace
+from ui.routes import GROUPS, LOCAL_QUEUES, NAV_ITEMS, NAV_LABELS, PINNED, matches
+from ui.routes import SCOPE_BOUND_PAGES as _SCOPE_BOUND_PAGES
+from utils.task_progress import preferred_active, task_summary
 from version import APP_NAME_CN, __version__, window_title
-
-
-#: 这些页面的数据来自"库分析范围"（媒体库/目录选择），范围没定时主操作无意义。
-#: 以前这个集合在 `_config_changed` 与 `_update_scope_pages` 各写了一遍，
-#: 改一处漏一处；现在只有这一份。
-_SCOPE_BOUND_PAGES = frozenset(
-    {"insight", "profile", "review", "delete", "dedup", "automation"}
-)
-
-
-class SidebarButton(QPushButton):
-    """侧边栏导航按钮 — 带图标和文本，支持选中态（颜色跟随主题）。"""
-
-    def __init__(self, icon_text: str, label: str, parent=None):
-        super().__init__(parent)
-        self.setText(f"  {icon_text}  {label}")
-        self.setCheckable(True)
-        self.setFixedHeight(44)
-        self.setCursor(Qt.PointingHandCursor)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self._refresh_style(False)
-
-    def _refresh_style(self, active: bool) -> None:
-        """根据当前主题与选中态刷新样式。"""
-        t = theme.theme()
-        accent = t["accent"]
-        hover = t["bg_hover"]
-        if active:
-            bg, color = accent, t["selection_text"]
-        else:
-            bg, color = "transparent", t["text_secondary"]
-        self.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {bg};
-                border: none;
-                border-radius: 8px;
-                padding-left: 16px;
-                text-align: left;
-                color: {color};
-                font-size: 13px;
-                font-weight: {"bold" if active else "normal"};
-                margin: 2px 10px;
-            }}
-            QPushButton:hover {{
-                background-color: {accent if active else hover};
-                color: {t["selection_text"] if active else t["text_primary"]};
-            }}
-        """)
-
-    def set_active(self, active: bool) -> None:
-        self.setChecked(active)
-        self._refresh_style(active)
 
 
 class MainWindow(QMainWindow):
     """Jellyfin Toolkit 主窗口。"""
 
-    NAV_ITEMS = [
-        ("🚀", "新手引导"),
-        ("📊", "库概览"),
-        ("❤️", "喜好画像"),
-        ("🏷️", "快速打标"),
-        ("🗑️", "删除暂存"),
-        ("🔁", "重复处理"),
-        ("🎬", "视频像素化检测"),
-        ("🔎", "替换版本检索"),
-        ("📝", "字幕缺失检测"),
-        ("✍️", "批量生成字幕"),
-        ("🔄", "视频版本管理"),
-        ("🔓", "画面修复（Lada）"),
-        ("🔧", "视频修复转码"),
-        ("📋", "NFO 关联修复"),
-        ("🗄️", "数据库工具"),
-        ("🧩", "分集合并"),
-        ("🤖", "自动化工作台"),
-        ("⚙️", "设置"),
-        ("📌", "任务中心"),
-    ]
+    NAV_ITEMS = NAV_ITEMS
 
     def __init__(self, cfg: ToolkitConfig | None = None):
         super().__init__()
@@ -121,21 +55,36 @@ class MainWindow(QMainWindow):
         theme.set_current(self.cfg.theme)
 
         self.setWindowTitle(window_title())
-        self.resize(1100, 720)
+        self.resize(1180, 760)
         self.setMinimumSize(900, 600)
 
-        # ffmpeg 路径每次启动时按「用户配置 > 程序目录 > PATH > 常见位置」解析
-        from utils.tools import resolve_tool
-
-        self.ffmpeg_path = resolve_tool("ffmpeg")
-
+        self.setProperty("reduceMotion", self.cfg.reduce_motion)
+        self._page_factories = {}
+        self._back_stack = []
         self._setup_ui()
+        if self.cfg.load_error:
+            self.config_notice = QPushButton("配置只读 · 查看原因", self)
+            self.config_notice.setToolTip(self.cfg.load_error)
+            self.config_notice.clicked.connect(
+                lambda: QMessageBox.warning(self, "正在使用临时设置", self.cfg.load_error)
+            )
+            self.statusBar().addPermanentWidget(self.config_notice)
+        self.tool_notice = QPushButton(self)
+        self.tool_notice.setObjectName("tool-notice")
+        self.tool_notice.clicked.connect(self.open_media_settings)
+        self.statusBar().addPermanentWidget(self.tool_notice)
+        self._refresh_tool_notice()
         self.data_profile_button = QPushButton('资料库')
         self.data_profile_button.setObjectName('data-profile-button')
         from config import BASE_DIR
         self.data_profile_button.setToolTip('当前数据位置：' + str(BASE_DIR))
         self.data_profile_button.clicked.connect(self._show_data_profile)
         self.statusBar().addPermanentWidget(self.data_profile_button)
+        self._activity = QLabel()
+        self._activity.setTextFormat(Qt.PlainText)
+        self._activity.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._activity.setProperty("cssClass", "muted-label")
+        self.statusBar().addWidget(self._activity, 1)
         self._last_config_values = asdict(self.cfg)
         self._last_config_context = state_context(self.cfg)
         self.apply_stylesheet()
@@ -145,23 +94,18 @@ class MainWindow(QMainWindow):
         events.config_changed.connect(self._config_changed)
         TaskManager.instance().changed.connect(self._task_summary)
 
-        if not self.ffmpeg_path:
-            QMessageBox.warning(
-                self,
-                "未找到 FFmpeg",
-                "未检测到 ffmpeg，视频修复 / 转码 / 分集合并扫描将不可用。\n\n"
-                "解决方式（任选其一）：\n"
-                "1. 打开「设置 → FFmpeg 转码设置」，点「浏览」指定 ffmpeg 可执行文件；\n"
-                "2. 把 ffmpeg/ffprobe 放进程序目录下的 bin\\ 子目录；\n"
-                "3. 安装 FFmpeg 并确保它在系统 PATH 中。",
-            )
-        elif not QFileInfo(self.ffmpeg_path).isExecutable():
-            QMessageBox.warning(
-                self,
-                "FFmpeg 不可用",
-                f"解析到的 ffmpeg 路径不可执行：\n{self.ffmpeg_path}\n"
-                "请在「设置 → FFmpeg 转码设置」里重新指定。",
-            )
+    def _refresh_tool_notice(self):
+        """工具缺失只限制对应功能，不阻塞其它页面或冒充能力检测通过。"""
+        from utils.tools import resolve_tool
+
+        self.ffmpeg_path = resolve_tool("ffmpeg")
+        probe = resolve_tool("ffprobe")
+        missing = [name for name, path in (("FFmpeg", self.ffmpeg_path), ("ffprobe", probe))
+                   if not path or not QFileInfo(path).isExecutable()]
+        if missing:
+            self.tool_notice.setText("配置 " + " / ".join(missing))
+            self.tool_notice.setToolTip("未找到可执行文件，部分视频分析、修复和合并功能受限。点击进入设置。")
+        self.tool_notice.setVisible(bool(missing))
 
     # ── 主题管理 ──
     def _show_data_profile(self):
@@ -182,105 +126,353 @@ class MainWindow(QMainWindow):
             apply_theme = getattr(page, "apply_theme", None)
             if callable(apply_theme):
                 apply_theme()
-        # 侧边栏按钮样式自管理，需手动刷新
-        for i, btn in enumerate(self._nav_buttons):
-            btn._refresh_style(i == self.stack.currentIndex())
+        for button in self._nav_buttons:
+            button.update()
 
     def apply_stylesheet(self) -> None:
+        # Native selection, checkbox, disabled and placeholder colours follow the theme too.
+        palette = self.palette()
+        for role, token in (
+            (QPalette.Window, "bg_dark"), (QPalette.WindowText, "text_primary"),
+            (QPalette.Base, "bg_input"), (QPalette.Text, "text_primary"),
+            (QPalette.ButtonText, "text_primary"), (QPalette.Button, "bg_card"),
+            (QPalette.Highlight, "accent_dark"), (QPalette.PlaceholderText, "text_muted"),
+        ):
+            palette.setColor(role, QColor(theme.color(token)))
+        palette.setColor(QPalette.HighlightedText, QColor(Qt.white))
+        self.setPalette(palette)
         self.setStyleSheet(build_stylesheet())
 
-    # ── UI 构建 ──
     def _setup_ui(self) -> None:
-        central = QWidget()
+        central = Workspace()
+        central.setObjectName("workspace")
         self.setCentralWidget(central)
         root = QHBoxLayout(central)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
-
-        sidebar = QFrame()
+        root.setContentsMargins(10, 10, 10, 8)
+        root.setSpacing(10)
+        sidebar = self.sidebar = QFrame()
         sidebar.setObjectName("sidebar")
         sidebar.setFixedWidth(SIDEBAR_WIDTH)
-        sidebar_layout = QVBoxLayout(sidebar)
-        sidebar_layout.setContentsMargins(0, 16, 0, 16)
-        sidebar_layout.setSpacing(4)
+        rail = QVBoxLayout(sidebar)
+        rail.setContentsMargins(8, 10, 8, 8)
+        rail.setSpacing(4)
 
-        logo = QLabel(f"🎬 {APP_NAME_CN}")
+        brand = QHBoxLayout()
+        brand.setContentsMargins(4, 4, 4, 6)
+        self.rail_toggle = RailToggle()
+        brand.addWidget(self.rail_toggle, 0, Qt.AlignLeft)
+        self.rail_toggle.toggled.connect(self._toggle_rail)
+        self._rail_width = QVariantAnimation(self)
+        self._rail_width.setEasingCurve(QEasingCurve.OutCubic)
+        self._rail_width.setDuration(220)
+        self._rail_width.valueChanged.connect(sidebar.setFixedWidth)
+        self._rail_width.finished.connect(self._settle_rail)
+        QShortcut(QKeySequence("Ctrl+B"), self, self.rail_toggle.click)
+        self._brand = QWidget()
+        name = QVBoxLayout(self._brand)
+        name.setContentsMargins(4, 0, 0, 0)
+        name.setSpacing(0)
+        logo = QLabel(APP_NAME_CN)
         logo.setObjectName("logo")
-        logo_font = ui_font(16, bold=True)
-        if logo_font is not None:
-            logo.setFont(logo_font)
-        logo.setFixedHeight(70)
-        sidebar_layout.addWidget(logo)
-
-        sep = QFrame()
-        sep.setObjectName("sidebar-sep")
-        sep.setFrameShape(QFrame.HLine)
-        sidebar_layout.addWidget(sep)
-        sidebar_layout.addSpacing(12)
-
-        self._nav_buttons: list[SidebarButton] = [None] * len(self.NAV_ITEMS)
-        groups = [
-            ("首页与连接", (0, 17)),
-            ("内容审核", (1, 2, 3, 4)),
-            ("版本与分集", (5, 15)),
-            ("字幕管理", (8, 9)),
-            ("媒体处理", (6, 7, 11, 10, 12)),
-            ("工作流与任务", (16, 18)),
-            ("高级维护", (13, 14)),
-        ]
-        nav_content = QWidget()
-        nav_layout = QVBoxLayout(nav_content)
-        nav_layout.setContentsMargins(0, 0, 0, 0)
-        nav_layout.setSpacing(2)
-        for name, indices in groups:
-            heading = QLabel(name)
-            heading.setProperty("cssClass", "nav-group")
-            nav_layout.addWidget(heading)
-            for index in indices:
-                icon, label = self.NAV_ITEMS[index]
-                btn = SidebarButton(icon, label)
-                btn.clicked.connect(lambda checked, idx=index: self._navigate(idx))
-                self._nav_buttons[index] = btn
-                nav_layout.addWidget(btn)
-
-        nav_layout.addStretch()
-        navigation = QScrollArea()
-        navigation.setObjectName("navigation-scroll")
-        navigation.setWidgetResizable(True)
-        navigation.setFrameShape(QFrame.NoFrame)
-        navigation.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        navigation.setWidget(nav_content)
-        sidebar_layout.addWidget(navigation, 1)
-
-        sidebar_layout.addStretch()
-
+        name.addWidget(logo)
         ver = QLabel(f"v{__version__}")
         ver.setObjectName("version-label")
-        ver.setAlignment(Qt.AlignCenter)
-        sidebar_layout.addWidget(ver)
-        sidebar_layout.addSpacing(8)
+        name.addWidget(ver)
+        brand.addWidget(self._brand, 1)
+        self._brand.setMinimumWidth(0)
+        self._brand.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        rail.addLayout(brand)
 
+        self.nav_search = NavigationSearch()
+        self.nav_search.setObjectName("nav-search")
+        self.nav_search.setAccessibleName("搜索功能")
+        self.nav_search.setPlaceholderText("搜索功能    Ctrl+K")
+        self.nav_search.setClearButtonEnabled(True)
+        self.back_button = QToolButton()
+        self.back_button.setObjectName("back-button")
+        self.back_button.setArrowType(Qt.LeftArrow)
+        self.back_button.setFixedSize(30, 30)
+        self.back_button.setAccessibleName("返回上一页")
+        self.back_button.clicked.connect(self.go_back)
+        self.back_button.hide()
+        QShortcut(QKeySequence("Alt+Left"), self, self.go_back)
+        search_row = QHBoxLayout()
+        search_row.setSpacing(5)
+        search_row.addWidget(self.back_button)
+        search_row.addWidget(self.nav_search, 1)
+        rail.addLayout(search_row)
+        self._nav_buttons = [SidebarButton(icon, label) for icon, label in self.NAV_ITEMS]
+        for index, btn in enumerate(self._nav_buttons):
+            btn.clicked.connect(lambda _=False, idx=index: self._navigate(idx))
+            label = NAV_LABELS[index]
+            if label in LOCAL_QUEUES:
+                btn.setAcceptDrops(True)
+                btn.setToolTip(f"{label} · 可直接拖入视频或目录")
+                btn.files_dropped.connect(lambda paths, label=label: self.open_queue(label, paths))
+
+        nav_content = self.nav_content = NavigationRail()
+        nav_content.setObjectName("nav-content")
+        nav_layout = QVBoxLayout(nav_content)
+        nav_layout.setContentsMargins(0, 0, 0, 0)
+        nav_layout.setSpacing(1)
+        self._headings = []
+        for name, indices in GROUPS:
+            heading = QToolButton()
+            heading.setText(name)
+            heading.setAccessibleName(name)
+            heading.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            heading.setArrowType(Qt.DownArrow)
+            heading.setCheckable(True)
+            heading.setChecked(True)
+            heading.setToolTip(f"展开或收起{name}分组")
+            heading.setCursor(Qt.PointingHandCursor)
+            heading.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            heading.setProperty("cssClass", "nav-group")
+            heading.toggled.connect(self._group_toggled)
+            self._headings.append((heading, indices))
+            nav_layout.addWidget(heading)
+            for idx in indices:
+                nav_layout.addWidget(self._nav_buttons[idx])
+        self._no_matches = QLabel("未找到功能，试试「字幕」")
+        self._no_matches.setProperty("cssClass", "muted-label")
+        self._no_matches.setAlignment(Qt.AlignCenter)
+        self._no_matches.hide()
+        nav_layout.addWidget(self._no_matches)
+        nav_layout.addStretch()
+        self.navigation = QScrollArea()
+        self.navigation.setObjectName("navigation-scroll")
+        self.navigation.setWidgetResizable(True)
+        self.navigation.setFrameShape(QFrame.NoFrame)
+        self.navigation.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.navigation.setWidget(nav_content)
+        rail.addWidget(self.navigation, 1)
+        sep = QFrame()
+        sep.setObjectName("sidebar-sep")
+        sep.setFixedHeight(1)
+        rail.addWidget(sep)
+        for idx in PINNED:
+            rail.addWidget(self._nav_buttons[idx])
+        self.nav_search.textChanged.connect(self._filter_navigation)
+        self.nav_search.returnPressed.connect(self._open_match)
+        self.nav_search.step.connect(self._move_match)
+        QShortcut(QKeySequence("Ctrl+K"), self, self._focus_search)
+        QShortcut(QKeySequence("Escape"), self.nav_search, self.nav_search.clear,
+                  context=Qt.WidgetShortcut)
+        QShortcut(QKeySequence("Ctrl+J"), self, lambda: self._navigate(NAV_LABELS.index("任务中心")))
+        self._task_button = self._nav_buttons[NAV_LABELS.index("任务中心")]
+        self._task_button.setToolTip("查看进度与历史记录    Ctrl+J")
         root.addWidget(sidebar)
 
-        self.stack = QStackedWidget()
+        self.stack = PageStack()
+        self.work_area = PageStack()
+        self.work_area.addWidget(self.stack)
         main_content = QWidget()
         content_layout = QVBoxLayout(main_content)
         content_layout.setContentsMargins(0, 0, 0, 0)
         from ui.scope_selector import ScopeBar
 
-        self.scope_bar = ScopeBar(self.cfg, self)
+        self.scope_bar = ScopeBar(self.cfg, self, host=self.work_area)
+        ButtonFeedback(self.scope_bar)
         content_layout.addWidget(self.scope_bar)
-        content_layout.addWidget(self.stack, 1)
+        content_layout.addWidget(self.work_area, 1)
         root.addWidget(main_content, 1)
         #: 真实的功能页面（stack 里放的是套了滚动区的容器，见 register_page）
         self._pages: list = []
 
-    def _navigate(self, idx: int) -> None:
+    def _toggle_rail(self, compact):
+        self._rail_width.stop()
+        if compact:
+            self.nav_search.clear()
+        self.nav_search.setVisible(not compact)
+        self._sync_back()
+        self._brand.setVisible(not compact)
+        self._filter_navigation(self.nav_search.text())
+        target = 68 if compact else SIDEBAR_WIDTH
+        if self.property("reduceMotion") or not self.isVisible():
+            self.sidebar.setFixedWidth(target)
+            self._settle_rail()
+            return
+        self._rail_width.setStartValue(self.sidebar.width())
+        self._rail_width.setEndValue(target)
+        self._rail_width.start()
+
+    def _settle_rail(self):
+        idx = self.stack.currentIndex()
+        if 0 <= idx < len(self._nav_buttons) and idx not in PINNED:
+            self.navigation.ensureWidgetVisible(self._nav_buttons[idx], 0, 8)
+
+    def _group_toggled(self):
+        self._filter_navigation(self.nav_search.text(), keep_scroll=True)
+
+    def _filter_navigation(self, query, *, keep_scroll=False):
+        hits = matches(query)
+        compact = self.rail_toggle.isChecked()
+        searching = bool(query.strip())
+        for heading, indexes in self._headings:
+            heading.setVisible(not compact and not searching)
+            heading.setArrowType(Qt.DownArrow if heading.isChecked() else Qt.RightArrow)
+            for idx in indexes:
+                self._nav_buttons[idx].setVisible(idx in hits and (compact or searching or heading.isChecked()))
+        self._no_matches.setVisible(not hits)
+        self.nav_content.layout().activate()
+        self.nav_content.select(self.nav_content.selected, snap=True)
+        if not keep_scroll:
+            self.navigation.verticalScrollBar().setValue(0)
+        self._search_hits = hits if searching else []
+        self._match_cursor = 0
+        self._move_match(0)
+
+    def _move_match(self, step):
+        hits = getattr(self, "_search_hits", ())
+        if not hits:
+            self.nav_content.suggest(None)
+            return
+        self._match_cursor = (self._match_cursor + step) % len(hits)
+        btn = self._nav_buttons[hits[self._match_cursor]]
+        self.nav_content.suggest(btn)
+        if hits[self._match_cursor] not in PINNED:
+            self.navigation.ensureWidgetVisible(btn, 0, 8)
+
+    def _focus_search(self):
+        self.rail_toggle.setChecked(False)
+        self.nav_search.setFocus()
+        self.nav_search.selectAll()
+
+    def open_media_settings(self):
+        self.open_settings_section("媒体工具")
+
+    def choose_library_scope(self):
+        """Resume setup only while the requested page is still in front."""
+        index = NAV_LABELS.index("库概览")
+        self._navigate(index)
+        if index in self._page_factories:
+            return
+
+        def show(remaining):
+            if (self.stack.currentIndex() != index or self.scope_bar._dialog is not None
+                    or getattr(self, "_closing", False)):
+                return
+            if not self.scope_bar._tasks_running():
+                self.scope_bar.open_selector(setup=True)
+            elif remaining:
+                QTimer.singleShot(100, self, lambda: show(remaining - 1))
+            else:
+                self.statusBar().showMessage("已保存，任务结束后请在页顶选择分析范围。", 12000)
+        show(30)
+
+    def open_settings_section(self, section):
+        if self.goto_label("设置"):
+            self._pages[self.stack.currentIndex()].open_section(section)
+
+    def open_guide_target(self, label):
+        if label == "新片入库":
+            return self.open_intake()
+        if self.goto_label(label) and label == "设置":
+            self._pages[self.stack.currentIndex()].open_section("连接")
+
+    def open_intake(self, paths=(), *, batch_id=None):
+        idx = NAV_LABELS.index("自动化工作台")
+        page = self.ensure_page(idx)
+        if page is None:
+            return False
+        if page.intake.running and (paths or (batch_id and page.intake.worker.intake_id != batch_id)):
+            self.statusBar().showMessage("新片批次正在运行，请等待结束。", 8000)
+            return False
+        page.sections.setCurrentIndex(1)
+        self._navigate(idx)
+        if batch_id:
+            return page.intake.open_batch(batch_id)
+        if paths:
+            return page.receive_intake(paths)
+        return True
+
+    def _sync_back(self):
+        self.back_button.setVisible(bool(self._back_stack) and not self.rail_toggle.isChecked())
+        if self._back_stack:
+            self.back_button.setToolTip(f"返回{NAV_LABELS[self._back_stack[-1]]}    Alt+←")
+
+    def go_back(self):
+        if self.scope_bar._dialog is not None:
+            self.scope_bar.dismiss()
+        elif self._back_stack:
+            self._navigate(self._back_stack.pop(), remember=False)
+
+    def open_queue(self, label, paths):
+        """Append to an existing queue. Never interpret a drop as approval to write."""
+        if label not in LOCAL_QUEUES or not paths:
+            return False
+        # Leave file tests and directory traversal to the receiving queue's
+        # existing worker. Never walk a folder in a drag event or re-enumerate it.
+        inputs = list(dict.fromkeys(str(p) for p in paths if p))
+        return bool(inputs) and self.transfer(label, LOCAL_QUEUES[label], inputs)
+
+    def continue_library(self, label, payload):
+        if label not in NAV_LABELS or not self.scope_bar.selection_ready():
+            self.statusBar().showMessage("请先确认媒体库范围，再继续分析。", 8000)
+            return False
+        return self.transfer(label, "continue_from_library", payload)
+
+    def transfer(self, label, method, *args):
+        """Open the receiving page only after it accepts the handoff."""
+        if getattr(self, "_closing", False) or label not in NAV_LABELS:
+            return False
+        idx = NAV_LABELS.index(label)
+        target = self.ensure_page(idx)
+        receive = getattr(target, method, None)
+        if not callable(receive):
+            self.statusBar().showMessage(f"「{label}」无法接收本次内容，请检查该页面并重试。", 10000)
+            return False
+        if method != "receive_requests" and busy(target):
+            self.statusBar().showMessage(f"「{label}」仍有任务在运行，本次未加入。请稍后重试。", 10000)
+            return False
+        result = receive(*args)
+        if result is False or (method == "continue_from_library" and result is not True):
+            reason = ("结果已失效或当前不可接收，请重新分析后再试。" if method == "continue_from_library"
+                      else f"「{label}」未接收本次清单，原有队列保留。")
+            self.statusBar().showMessage(reason, 10000)
+            return False
+        self._navigate(idx)
+        return True
+
+    def _open_match(self):
+        if self.nav_search.text().strip() and self._search_hits:
+            idx = self._search_hits[self._match_cursor]
+            if (NAV_LABELS[idx] == "自动化工作台" and any(
+                    word in self.nav_search.text().casefold() for word in ("入库", "新片", "ltx", "压缩", "映简"))):
+                self.open_intake()
+            else:
+                self._navigate(idx)
+            self._nav_buttons[idx].setFocus()
+
+    def _navigate(self, idx: int, *, remember=True) -> None:
         """切换页面，更新按钮选中状态。"""
+        if not 0 <= idx < len(self._pages) or getattr(self, "_closing", False):
+            return
+        previous = self.stack.currentIndex()
+        if (remember and 0 <= previous < len(NAV_LABELS) and previous != idx
+                and previous not in self._page_factories):
+            self._back_stack.append(previous)
+            self._back_stack = self._back_stack[-24:]
+        self._sync_back()
+        self.scope_bar.dismiss()
+        self.ensure_page(idx)
+        for heading, indices in self._headings:
+            if idx in indices:
+                heading.setChecked(True)
+                break
+        self.nav_search.clear()
         for i, btn in enumerate(self._nav_buttons):
-            btn.set_active(i == idx)
+            if btn.isChecked() or i == idx:
+                btn.set_active(i == idx)
         self.stack.setCurrentIndex(idx)
-        self._prompt_scope_if_needed()
+        self.scope_bar.setVisible(self._current_page_module() in _SCOPE_BOUND_PAGES
+                                  or self._current_page_module() in {"subtitle_gen", "lada", "censorship"})
+        if idx not in PINNED:
+            self.navigation.widget().layout().activate()
+            self.navigation.ensureWidgetVisible(self._nav_buttons[idx], 0, 8)
+        self.nav_content.select(self._nav_buttons[idx] if idx not in PINNED else None)
+        in_intake = (self._current_page_module() == "automation" and self._pages[idx].sections.currentIndex() == 1)
+        self.scope_bar.set_context(self._current_page_module() in _SCOPE_BOUND_PAGES and not in_intake)
 
     def _config_changed(self):
         current, context = asdict(self.cfg), state_context(self.cfg)
@@ -288,8 +480,10 @@ class MainWindow(QMainWindow):
         if current == previous and context == self._last_config_context:
             return
         scope_only = all(value == previous.get(key) for key, value in current.items()
-                         if not key.startswith("library_scope_"))
+                         if not key.startswith("library_scope_") and key not in {"theme", "reduce_motion"})
         self._last_config_values, self._last_config_context = current, context
+        if not scope_only:
+            self._refresh_tool_notice()
         for page in self._pages:
             module = type(page).__module__.rsplit(".", 1)[-1]
             if scope_only and module not in _SCOPE_BOUND_PAGES:
@@ -301,29 +495,24 @@ class MainWindow(QMainWindow):
                 refresh_configuration(page)
         self._update_scope_pages()
 
-    def _update_scope_pages(self):
+    def _update_scope_pages(self, pages=None):
         ready = self.scope_bar.selection_ready()
-        for page in self._pages:
+        for page in self._pages if pages is None else pages:
             module = type(page).__module__.rsplit(".", 1)[-1]
             if module in _SCOPE_BOUND_PAGES:
-                # 老做法是 `page.setEnabled(ready)` —— 未选范围时整页变灰。
-                # 用户看到的是"侧边栏能点、点进去全灰、连扫描都按不了"，
-                # 而新手引导恰恰把用户送进「库概览」。
-                # 现在页面照常可读可滚动，只禁用主操作按钮（底部动作栏），
-                # 原因由顶部范围条常驻说明，导航空闲时也会弹一次提示。
                 page.setProperty("scopeReady", ready)
-                footer = getattr(page, "_action_footer", None)
-                if footer is not None:
-                    footer.setEnabled(ready)
-                    footer.setToolTip("" if ready else "请先在顶部选择媒体库 / 目录范围")
-                else:
-                    # 工作区式页面（复核/找无码版）没有底部动作栏，直接管主按钮
-                    from ui.layout import primary_action
-
-                    button = primary_action(page)
-                    if button is not None:
-                        button.setEnabled(ready)
-                        button.setToolTip("" if ready else "请先在顶部选择媒体库 / 目录范围")
+                # Disable only scope-dependent commands; local inputs, history,
+                # reading the previous result and stopping a job remain available.
+                default = getattr(page, "_action_footer", None)
+                if default is None:
+                    default = getattr(page, "btn_analyze", None)
+                for control in getattr(page, "scope_controls", (default,)):
+                    if control is not None:
+                        if control.property("scopeTip") is None:
+                            control.setProperty("scopeTip", control.toolTip())
+                        control.setEnabled(ready)
+                        control.setToolTip(control.property("scopeTip") if ready else
+                                           "先选择库分析范围，再执行此操作")
             elif module in {"subtitle_gen", "lada"}:
                 page.btn_scan.setEnabled(ready and not busy(page))
 
@@ -332,17 +521,6 @@ class MainWindow(QMainWindow):
         if 0 <= index < len(self._pages):
             return type(self._pages[index]).__module__.rsplit(".", 1)[-1]
         return ""
-
-    def _prompt_scope_if_needed(self) -> bool:
-        """进入需要库范围的页面时，若还没选范围就明确提示（返回是否已就绪）。"""
-        if self.scope_bar.selection_ready():
-            return True
-        if self._current_page_module() in _SCOPE_BOUND_PAGES:
-            self.statusBar().showMessage(
-                "这个页面需要先选定库分析范围：点顶部「选择媒体库 / 目录…」，选好后再按主按钮。",
-                15000,
-            )
-        return False
 
     def goto_label(self, label: str) -> bool:
         """按侧边栏标题跳转；目标是"需要范围"的页面且范围未定时，直接弹选择框。
@@ -353,63 +531,118 @@ class MainWindow(QMainWindow):
         """
         if label not in NAV_LABELS:
             return False
-        self._navigate(NAV_LABELS.index(label))
+        idx = NAV_LABELS.index(label)
+        self._navigate(idx)
+        if self.stack.currentIndex() != idx or idx in self._page_factories:
+            return False
         if (not self.scope_bar.selection_ready()
                 and self._current_page_module() in _SCOPE_BOUND_PAGES):
             self.scope_bar.open_selector()
             return False
         return True
+
     def _task_summary(self):
+        if getattr(self, "_closing", False):
+            return
         manager = TaskManager.instance()
         active = [entry["record"] for entry in manager._active.values()]
+        text = "任务中心"
         if active:
-            self.statusBar().showMessage(
-                f"{len(active)} 个任务进行中 · {active[-1]['title']} · {active[-1]['progress']}% · 在任务中心查看/停止"
-            )
-        elif manager.records:
-            last = manager.records[-1]
-            self.statusBar().showMessage(
-                last["title"]
-                + " · "
-                + {"succeeded": "完成", "failed": "失败", "cancelled": "已取消"}.get(
-                    last["status"], last["status"]
-                )
-            )
+            text += f"   ·   {len(active)}"
+            last = preferred_active(active) or active[-1]
+            summary = f"{last['title']}   {task_summary(last)}"
+            self._task_button.setToolTip(summary + "    Ctrl+J")
+            self._activity.setText(summary)
+            self._activity.setToolTip(summary)
+        else:
+            self._activity.clear()
+            self._activity.setToolTip("")
+            self._task_button.setToolTip("查看进度与历史记录    Ctrl+J")
+            if manager.records and not self.statusBar().currentMessage():
+                last = manager.records[-1]
+                self.statusBar().showMessage(f"{last['title']}   {task_summary(last)}", 4500)
+        if self._task_button.text() != text:
+            self._task_button.setText(text)
+            self._task_button.setAccessibleName(text)
+
+    def register_factory(self, factory):
+        """先占定导航索引。未访问的容器没有页面状态、信号或后台线程。"""
+        idx = len(self._pages)
+        slot = QWidget()
+        layout = QVBoxLayout(slot)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self._page_factories[idx] = factory
+        self._pages.append(slot)
+        self.stack.addWidget(slot)
+        return idx
+
+    def ensure_page(self, idx):
+        """导航和跨页事件共用实例。失败后保留工厂，点击导航即可重试。"""
+        if getattr(self, "_closing", False):
+            return None
+        factory = self._page_factories.get(idx)
+        if factory is None:
+            return self._pages[idx]
+        layout = self.stack.widget(idx).layout()
+        try:
+            page = factory()
+            container = self._wrap_page(page)
+        except Exception as exc:
+            sys.excepthook(*sys.exc_info())
+            title = self.NAV_ITEMS[idx][1]
+            message = f"「{title}」加载失败。请重新点击页面重试。"
+            self.statusBar().showMessage(message)
+            if not layout.count():
+                error = QLabel()
+                error.setTextFormat(Qt.PlainText)
+                error.setWordWrap(True)
+                error.setAlignment(Qt.AlignCenter)
+                layout.addWidget(error)
+            layout.itemAt(0).widget().setText(f"{message}\n{type(exc).__name__} · {exc}")
+            return None
+        self._pages[idx] = page
+        del self._page_factories[idx]
+        if layout.count():
+            error = layout.takeAt(0).widget()
+            error.hide()
+            error.deleteLater()
+        layout.addWidget(container)
+        # Other pages may be locked by a running task. Never re-enable their
+        # primary buttons just because a different page was opened.
+        self._update_scope_pages((page,))
+        return page
 
     def register_page(self, page: QWidget) -> None:
-        """注册页面；快速打标使用内部滚动工作区，其余表单套外层滚动区。
+        """保留按构建顺序直接注册的入口，供单页使用与测试。"""
+        container = self._wrap_page(page)
+        self._pages.append(page)
+        self.stack.addWidget(container)
+        self._update_scope_pages((page,))
 
-        为什么要滚动区：默认窗口只有 1100x720，左边栏固定占掉约 200px，
-        内容区实际不到 900px。密集的参数行（一行 4~6 个控件）在这个宽度下
-        放不下，Qt 会把控件**压到比最小尺寸还小** —— 结果是标签被截断、
-        控件互相叠压。套上滚动区之后，内容按自己的最小宽度排版，
-        窗口不够宽就出现滚动条，控件不再被挤压。
-
-        快速打标的结果表/标签/卡片自行滚动，不能再套外层滚动或搬走工具栏。
-        注意 ``stack`` 里放的是容器而不是页面本身，所以另外用 ``_pages``
-        记住真实页面 —— ``closeEvent`` 要按页面调 ``shutdown()``。
-        """
-        workspace = type(page).__module__ in {"ui.pages.review", "ui.pages.censor_replace"}
-        scroll = None
-        if not workspace:
+    @staticmethod
+    def _wrap_page(page: QWidget) -> QWidget:
+        """已有内部滚动区的页面只固定操作栏，避免两层滚动条争抢滚轮。"""
+        module = type(page).__module__
+        workspace = module in {"ui.pages.review", "ui.pages.censor_replace", "ui.pages.tasks", "ui.pages.automation"}
+        content = page
+        if not workspace and module not in {"ui.pages.insight", "ui.pages.settings", "ui.pages.merge"}:
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QScrollArea.Shape.NoFrame)
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             scroll.setWidget(page)
-        self._pages.append(page)
+            content = scroll
         if hasattr(page, "cfg"):
             page._state_context = state_context(page.cfg)
         container = QWidget()
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(page if workspace else scroll, 1)
+        layout.addWidget(content, 1)
         if not workspace:
-            compact_forms(page)
-            collapse_advanced(page)
-            dock_actions(page, layout)
-        self.stack.addWidget(container)
-        self._update_scope_pages()
+            wrap_descriptions(page)
+        dock_actions(page, layout)
+        ButtonFeedback(container)
+        return container
 
     def closeEvent(self, event):
         """保存配置并停止所有后台线程，避免 "QThread destroyed while running" 崩溃。"""
@@ -435,12 +668,13 @@ class MainWindow(QMainWindow):
         from PySide6.QtCore import QCoreApplication
 
         QCoreApplication.processEvents()
-        self.cfg.save()
+        if not self.cfg.load_error and asdict(self.cfg) != self._last_config_values:
+            try:
+                self.cfg.save()
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(self, "本次设置未保存", str(exc))
         super().closeEvent(event)
 
     def _retry_close(self):
         self._close_pending = False
         self.close()
-
-
-NAV_LABELS = [label for _icon, label in MainWindow.NAV_ITEMS]

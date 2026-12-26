@@ -16,20 +16,25 @@ from PySide6.QtGui import QCursor, QDesktopServices
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
-    QHBoxLayout,
     QLabel,
     QPushButton,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QHeaderView,
+    QSizePolicy,
     QComboBox,
+    QMessageBox,
     QMenu,
 )
 
 from config import ToolkitConfig
 
-from ui.widgets import (DragDropListWidget, LogPanel, InfoCard, FileInputActions,
+from ui.glass import GlassTabWidget
+from ui.workflow import ActionBar, PageHeader
+from ui.video_preflight import preview_timer
+from utils.video_preflight import ManualPreview, direct_files
+from ui.widgets import (DragDropListWidget, LogPanel, FileInputActions,
                         ScrollableListDialog)
 from utils.censor_tags import update_jellyfin_db_tags
 from utils.nfo import update_nfo_censor_tags
@@ -136,8 +141,11 @@ class ReplaceWorker(QThread):
             stats = execute_replacements(plan, should_stop=lambda: self._stopped, log=self.log.emit)
             self.stats = stats
             stats['metadata'] = []
+            sync_tags = bool(getattr(self._cfg, "sync_uncensored_tags", True))
+            if not sync_tags:
+                self.log.emit("设置已关闭标签同步，未改动 NFO 或数据库标签。")
             for operation in stats.get("operations", []):
-                if operation.get("ok") and not self._stopped:
+                if sync_tags and operation.get("ok") and not self._stopped:
                     try:
                         outcome = self._sync_censor_metadata(operation["target"])
                     except Exception as exc:
@@ -145,6 +153,8 @@ class ReplaceWorker(QThread):
                         self.log.emit(f'文件已替换；元数据同步失败：{exc}')
                     stats['metadata'].append(outcome)
             stats['metadata_failed'] = sum(row.get('status') == 'failed' for row in stats['metadata'])
+            if stats['metadata_failed']:
+                stats.setdefault('error', f"文件替换后有 {stats['metadata_failed']} 项标签同步失败")
             self.finished.emit(stats["ok"], stats["fail"])
         except Exception as exc:
             self.stats = {"error": str(exc)}
@@ -165,8 +175,8 @@ class ReplaceWorker(QThread):
         else:
             self.log.emit("  ⚠️ 未找到同名 NFO，跳过 NFO 标签同步")
 
-        if not self._cfg:
-            self.log.emit("  ⚠️ 未提供配置，跳过 Jellyfin 数据库标签同步")
+        if not self._cfg or getattr(self._cfg, "library_source", "") == "api":
+            self.log.emit("  未选择本地库，跳过 Jellyfin 数据库标签同步")
             return result
         db_path = getattr(self._cfg, "jellyfin_db_path", "")
         if not db_path or not Path(db_path).exists():
@@ -178,8 +188,9 @@ class ReplaceWorker(QThread):
             )
             return result
         backup = not self._db_backed_up
-        self._db_backed_up = True
         ok, detail = update_jellyfin_db_tags(db_path, target, backup=backup, log=self.log.emit)
+        if ok:
+            self._db_backed_up = True
         result['server'] = 'completed' if ok else 'failed'
         result['server_detail'] = detail
         if not ok:
@@ -188,8 +199,18 @@ class ReplaceWorker(QThread):
         return result
 
 
-def _configuration_key(cfg):
-    return hashlib.sha256(json.dumps(vars(cfg), sort_keys=True, default=str).encode()).hexdigest()
+def _configuration_key(cfg, *, legacy_theme=None):
+    context = {key: value for key, value in vars(cfg).items() if key not in ("theme", "reduce_motion")}
+    if legacy_theme is not None:
+        context["theme"] = legacy_theme
+    return hashlib.sha256(json.dumps(context, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _matches_configuration_key(cfg, saved_key):
+    # v3.30.2 hashed the theme. Support either old palette on verification
+    # without weakening any viewer, data source, path or credential checks.
+    return any(saved_key == _configuration_key(cfg, legacy_theme=theme)
+               for theme in (None, "dark", "light"))
 
 
 def _save_upgrade_reference(data_dir, prepared, context_key, state):
@@ -236,6 +257,8 @@ class UpgradeWorker(QThread):
         def cancel():
             return self._stopped
         try:
+            if self.phase == "preview" and getattr(self, "automatic", False):
+                direct_files(self.payload[0] + self.payload[1], 64)
             service = MediaUpgradeService(self.cfg, data_dir=self.data_dir)
             if self.phase == 'preview':
                 value = service.preview(*self.payload, cancel=cancel, hash_files=False)
@@ -247,12 +270,18 @@ class UpgradeWorker(QThread):
                 self._save_reference(self.payload, 'executed')
             elif self.phase == 'verify':
                 value = service.verify(self.payload, cancel=cancel, log=self.log.emit)
+                failures = [r for r in value.get("rows", []) if r.get("status") != "verified"
+                            and not r.get("local_only")]
+                if failures:
+                    value["error"] = failures[0].get("error") or "继承核对未通过"
+                elif not value.get("rows"):
+                    value["error"] = "没有可核对的记录"
             elif self.phase == 'reload':
                 latest = self.data_dir / 'latest.json'
                 if not latest.exists():
                     raise ValueError('还没有保存过快照。请先预览配对，再选择「审阅并替换…」。')
                 reference = json.loads(latest.read_text(encoding='utf-8'))
-                if reference.get('context_key') != _configuration_key(self.cfg):
+                if not _matches_configuration_key(self.cfg, reference.get('context_key')):
                     raise ValueError('上次快照属于其他服务器/配置；请重新预览并保存快照')
                 prepared = service.load_snapshot(reference['snapshot_id'], reference['snapshot_sha256'])
                 value = {'prepared': prepared, 'state': reference.get('state')}
@@ -262,8 +291,12 @@ class UpgradeWorker(QThread):
             # so the page can notify other views about changed/recovered files.
             if not self._stopped or self.phase == 'execute':
                 self.result.emit(value)
+        except ManualPreview as exc:
+            if not self._stopped:
+                self.result.emit({"manual": str(exc)})
         except Exception as exc:
-            self.error.emit(str(exc))
+            if not self._stopped:
+                self.error.emit(str(exc))
 
 
 class ReplacePage(QWidget):
@@ -279,38 +312,47 @@ class ReplacePage(QWidget):
         self._revision = 0
         self._prepared_context = None
         self._report_path = None
+        self._preview_timer = preview_timer(self, self._auto_preview)
         self._setup_ui()
-        self.list_restored.paths_changed.connect(self._invalidate_plan)
-        self.list_library.paths_changed.connect(self._invalidate_plan)
+        self.list_restored.paths_changed.connect(self._queue_changed)
+        self.list_library.paths_changed.connect(self._queue_changed)
         events.config_changed.connect(self._invalidate_plan)
 
     def _setup_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(10)
-        title = QLabel('视频版本管理')
-        title.setProperty('cssClass', 'page-title')
-        layout.addWidget(title)
-        layout.addWidget(InfoCard(
-            '将已下载的更高画质或其他本地版本按完整标识配对，保留原文件路径、NFO、字幕及可恢复备份。\n'
-            '预览配对后选择「审阅并替换…」，后台自动准备快照。确认后才替换，服务器刷新完成后可核对继承。'))
+        layout.setContentsMargins(16, 12, 16, 10)
+        layout.setSpacing(8)
+        self.intake_button = QPushButton("从库匹配新片")
+        self.intake_button.setToolTip("将左侧的新文件交给新片入库，按编号从当前媒体库寻找旧版。保留此页清单。")
+        self.intake_button.clicked.connect(self._to_intake)
+        layout.addWidget(PageHeader("视频版本管理", "手动对照新旧文件。只有新片时，可从库中匹配旧版。",
+                                    actions=(self.intake_button,)))
         self.match_mode = QComboBox()
+        self.match_mode.setAccessibleName("配对方式")
         self.match_mode.addItem('通用本地版本：按完整标识配对并保留元数据', 'upgrade')
         self.match_mode.addItem('兼容：按 restored 文件名配对', 'restored')
         self.match_mode.addItem('兼容：按作品标识配对本地候选', 'release')
-        self.match_mode.currentIndexChanged.connect(self._invalidate_plan)
+        self.match_mode.currentIndexChanged.connect(self._queue_changed)
         layout.addWidget(self.match_mode)
         splitter = QSplitter()
-        splitter.setMaximumHeight(155)
+        splitter.setChildrenCollapsible(False)
+        splitter.setMaximumHeight(134)
         for label, callback, role, attribute in (
             ('本地新版本 / 文件夹', self._add_to_restored, 'restored', 'list_restored'),
             ('媒体库原文件 / 文件夹', self._add_to_library, 'library', 'list_library')):
             box = QWidget()
             column = QVBoxLayout(box)
             column.setContentsMargins(0, 0, 6, 0)
-            column.addWidget(QLabel(label))
+            heading = QLabel(label)
+            column.addWidget(heading)
             column.addWidget(FileInputActions(self, callback, role=role))
             paths = DragDropListWidget()
+            paths.setAccessibleName(label)
+            paths.setMinimumHeight(50)
+            paths.setMaximumHeight(78)
+            paths.paths_changed.connect(
+                lambda items, title=heading, name=label: title.setText(f"{name}  ·  {len(items)}")
+            )
             paths.files_dropped.connect(callback)
             column.addWidget(paths)
             setattr(self, attribute, paths)
@@ -327,14 +369,16 @@ class ReplacePage(QWidget):
         self.pairs.setProperty('taskInteractive', True)
         self.pairs.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self.pairs.horizontalHeader().setStretchLastSection(True)
-        for col, width in enumerate((230, 230, 100, 110)):
+        for col, width in enumerate((150, 170, 100, 95)):
             self.pairs.setColumnWidth(col, width)
-        self.pairs.setMinimumHeight(180)
-        layout.addWidget(self.pairs, 1)
+        self.pairs.setMinimumHeight(116)
+        self.results = GlassTabWidget()
+        self.results.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self.results.setMinimumHeight(150)
+        self.results.addTab(self.pairs, "配对结果")
         self.log_panel = LogPanel()
-        self.log_panel.setMaximumHeight(95)
-        layout.addWidget(self.log_panel)
-        buttons = QHBoxLayout()
+        self.results.addTab(self.log_panel, "处理日志")
+        layout.addWidget(self.results, 1)
         for attribute, text, callback in (
             ('btn_preview', '预览配对', self._preview),
             ('btn_start', '审阅并替换…', self._start),
@@ -345,17 +389,28 @@ class ReplacePage(QWidget):
             button = QPushButton(text)
             button.clicked.connect(callback)
             setattr(self, attribute, button)
-            buttons.addWidget(button)
         self.btn_start.setProperty('cssClass', 'accent')
-        clear = QPushButton('清空队列')
-        clear.clicked.connect(self._clear)
-        buttons.addWidget(clear)
-        layout.addLayout(buttons)
-        self.stats = QLabel('加入新版本和原文件后，预览配对。')
+        self.btn_clear = QPushButton("清空配对清单")
+        self.btn_clear.setToolTip("移除两侧输入和预览结果，磁盘文件保持不变。")
+        self.btn_clear.clicked.connect(self._clear)
+        self.stats = QLabel('分别加入本地新版本和媒体库原文件，再预览配对。')
         self.stats.setWordWrap(True)
         self.stats.setProperty('cssClass', 'muted-label')
-        layout.addWidget(self.stats)
+        self._action_footer = ActionBar(
+            self.btn_start, secondary=(self.btn_preview, self.btn_verify),
+            running=(self.btn_stop,), status=self.stats,
+            more=(self.btn_reload, self.btn_records, None, self.btn_clear),
+        )
+        layout.addWidget(self._action_footer)
         self._sync_buttons()
+
+    def _to_intake(self):
+        open_batch = getattr(self.window(), "open_intake", None)
+        if not callable(open_batch) or busy(self):
+            self.stats.setText("请在主窗口中使用，并等待当前任务结束。")
+            return
+        paths = [item.data(Qt.UserRole) for item in self.list_restored.selectedItems()]
+        open_batch(paths or self.list_restored.get_all_paths())
 
     def _generic(self):
         return self.match_mode.currentData() == 'upgrade'
@@ -370,15 +425,30 @@ class ReplacePage(QWidget):
         prepared_rows = self._prepared.get('rows', []) if self._prepared else []
         prepared_ready = bool(prepared_rows) and all(
             row.get('status') in _UPGRADE_RUNNABLE for row in prepared_rows)
-        self.btn_verify.setVisible(self._generic())
-        self.btn_reload.setVisible(self._generic())
-        self.btn_records.setVisible(self._generic())
+        self.btn_verify.setVisible(self._generic() and self._executed)
+        self.btn_reload.setEnabled(self._generic())
+        self.btn_records.setEnabled(self._generic())
         self.btn_start.setEnabled((prepared_ready or ready)
                                   and not self._executed if self._generic() else ready)
         self.btn_verify.setEnabled(self._generic() and bool(self._prepared) and self._executed)
         self.btn_stop.setEnabled(busy(self))
 
+    def _queue_changed(self, *_):
+        self._invalidate_plan()
+        if not self.list_restored.count() or not self.list_library.count():
+            return
+        if self._generic() and self.list_restored.count() + self.list_library.count() <= 64:
+            self.stats.setText("小批本地文件将自动配对，也可点「预览配对」立即检查。")
+            self._preview_timer.start()
+        else:
+            self.stats.setText("兼容模式或大批量清单请点「预览配对」。")
+
+    def _auto_preview(self):
+        if self._generic() and self._plan is None:
+            self._preview(automatic=True)
+
     def _invalidate_plan(self, *args):
+        self._preview_timer.stop()
         self._revision += 1
         self._plan = None
         self._prepared = None
@@ -387,35 +457,49 @@ class ReplacePage(QWidget):
         if isinstance(self._worker, UpgradeWorker) and self._worker.isRunning():
             self._worker.stop()
         self.pairs.setRowCount(0)
+        self.stats.setText('分别加入本地新版本和媒体库原文件，再预览配对。'
+                           if not self.list_restored.count() or not self.list_library.count()
+                           else '输入或设置已变化，请重新预览配对。')
         self._sync_buttons()
         self.btn_start.setEnabled(False)
         if busy(self):
             after_stopped(self, self._sync_buttons)
 
-    def _run_upgrade(self, phase, payload, *, review=False):
+    def _run_upgrade(self, phase, payload, *, review=False, automatic=False):
         from config import DATA_DIR
         context = self._context()
         worker = UpgradeWorker(deepcopy(self.cfg), Path(DATA_DIR) / 'media_upgrades', phase, payload)
+        worker.automatic = automatic
         self._worker = worker
         worker.log.connect(self.log_panel.log)
-        worker.error.connect(self.log_panel.log_error)
+        worker.error.connect(self._report_error)
         worker.result.connect(lambda result: self._upgrade_result(phase, result, context, review=review))
         worker.finished.connect(lambda: after_stopped(self, self._sync_buttons))
         self.btn_stop.setEnabled(True)
-        start_task(self, worker, {'preview': '预览本地视频版本配对', 'prepare': '保存版本继承快照',
+        started = start_task(self, worker, {'preview': '预览本地视频版本配对', 'prepare': '保存版本继承快照',
             'execute': '按已审阅快照替换本地视频', 'verify': '验证版本元数据和用户状态继承',
             'reload': '载入上次版本继承快照'}[phase], mutating=phase == 'execute')
+        self.btn_stop.setEnabled(started)
 
-    def _preview(self):
+    def _report_error(self, message):
+        self.log_panel.log_error(message)
+        self.stats.setText("操作失败，请查看处理日志。")
+        self.results.setCurrentWidget(self.log_panel)
+
+    def _preview(self, *, automatic=False):
+        self._preview_timer.stop()
         if busy(self):
             return
         restored, library = self.list_restored.get_all_paths(), self.list_library.get_all_paths()
         if not restored or not library:
-            self.log_panel.log_warning('请加入本地新版本及媒体库原文件，再预览配对。')
+            message = '请先添加' + ('本地新版本。' if not restored else '媒体库原文件。')
+            self.stats.setText(message)
+            self.log_panel.log_warning(message)
             return
         self._invalidate_plan()
         if self._generic():
-            self._run_upgrade('preview', (restored, library))
+            self.stats.setText("正在只读配对，尚未创建快照…")
+            self._run_upgrade('preview', (restored, library), automatic=automatic)
             return
         from utils.replacement import preview_replacements, preview_release_replacements
         mode = self.match_mode.currentData()
@@ -424,18 +508,29 @@ class ReplacePage(QWidget):
         self._worker = CallWorker(lambda cancel: preview_release_replacements(restored, library, cancel)
             if mode == 'release' else preview_replacements(restored, library, marker, cancel))
         self._worker.result.connect(lambda plan: self._show_plan(plan) if context == self._context() else None)
-        self._worker.error.connect(self.log_panel.log_error)
+        self._worker.error.connect(self._report_error)
         self._worker.finished.connect(lambda: after_stopped(self, self._sync_buttons))
-        start_task(self, self._worker, '生成本地视频配对计划')
+        self.btn_stop.setEnabled(start_task(self, self._worker, '生成本地视频配对计划'))
 
     def _show_plan(self, plan):
+        if isinstance(plan, dict) and plan.get("manual"):
+            self.stats.setText(f"{plan['manual']}，请点「预览配对」。")
+            return
         self._plan = plan
         rows = plan.get('rows', []) if isinstance(plan, dict) else plan
         self._render_rows(rows)
         self._sync_buttons()
-        self.stats.setText(f'配对计划 {len(rows)} 项。处理冲突或多候选后，可审阅并替换。')
+        if not rows:
+            self.stats.setText('没有可配对的视频，请检查输入目录、文件名和配对方式。')
+        elif all(row.get("status") in _UPGRADE_RUNNABLE for row in rows):
+            self.stats.setText(f'配对计划 {len(rows)} 项，可审阅并替换。')
+        elif self._generic():
+            self.stats.setText(f'配对计划 {len(rows)} 项。双击选择原文件，或右键移除冲突项。')
+        else:
+            self.stats.setText('兼容模式需要唯一匹配。请调整输入后重新预览配对。')
 
     def _render_rows(self, rows):
+        self.results.setCurrentWidget(self.pairs)
         self.pairs.setRowCount(0)
         for entry in rows:
             row = self.pairs.rowCount()
@@ -460,16 +555,21 @@ class ReplacePage(QWidget):
             pair_text = entry.get('target') or ' / '.join(candidates)
             for col, value in enumerate((entry.get('source', ''), pair_text,
                     entry.get('identifier', ''), _UPGRADE_STATUS.get(status, status), summary)):
-                cell = QTableWidgetItem(str(value))
+                text = str(value)
+                if col == 0 or (col == 1 and entry.get("target")):
+                    text = os.path.basename(text) or text
+                cell = QTableWidgetItem(text)
                 tip = str(value)
-                if status == 'ambiguous':
-                    tip += '\n双击这一行，选择要用的新版本'
+                if status == 'ambiguous' and self._generic():
+                    tip += '\n双击这一行，选择要保留路径的原文件'
                 elif status == 'container_convert':
-                    tip += '\n封装与原文件不同（如 mkv / mp4）；双击选择后会自动无损转封装'
+                    tip += '\n确认替换后，先尝试转换为原文件封装格式。'
                 cell.setToolTip(tip)
                 self.pairs.setItem(row, col, cell)
 
     def _pair_menu(self, pos) -> None:
+        if busy(self) or self._executed:
+            return
         row = self.pairs.rowAt(pos.y())
         rows = self._plan.get('rows', []) if isinstance(self._plan, dict) else []
         if not (0 <= row < len(rows)):
@@ -482,18 +582,21 @@ class ReplacePage(QWidget):
         menu.exec(self.pairs.viewport().mapToGlobal(pos))
 
     def _drop_row(self, row: int) -> None:
+        if busy(self) or self._executed:
+            return
         rows = self._plan.get('rows', []) if isinstance(self._plan, dict) else []
         if not drop_plan_row(rows, row):
             return
         self._revision += 1
         self._prepared = None
         self._prepared_context = None
-        self._render_rows(rows)
-        self._sync_buttons()
+        self._show_plan(self._plan)
         self.log_panel.log('已从本次配对里移除该文件；原文件不会被改动')
 
     def _choose_candidate(self, row: int, _column: int = 0) -> None:
         """Select the original media path when a candidate has several matches."""
+        if busy(self) or self._executed:
+            return
         rows = self._plan.get('rows', []) if isinstance(self._plan, dict) else []
         if not (0 <= row < len(rows)):
             return
@@ -510,16 +613,16 @@ class ReplacePage(QWidget):
             action = menu.addAction(os.path.basename(path))
             action.setToolTip(path)
             action.setData(path)
+        context = self._context()
         chosen = menu.exec(QCursor.pos())
-        if chosen is None:
+        if chosen is None or context != self._context() or busy(self):
             return
         if not apply_candidate_choice(rows, row, chosen.data()):
             return
         self._revision += 1
         self._prepared = None
         self._prepared_context = None
-        self._render_rows(rows)
-        self._sync_buttons()
+        self._show_plan(self._plan)
         if entry.get('convert_container'):
             suffix = Path(entry['target']).suffix
             self.log_panel.log(f'已选定：{os.path.basename(entry["target"])}'
@@ -538,6 +641,7 @@ class ReplacePage(QWidget):
         from config import DATA_DIR
         path = Path(self._report_path) if self._report_path else Path(DATA_DIR) / 'media_upgrades'
         if not path.exists() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            self.stats.setText('暂时没有可打开的记录。')
             self.log_panel.log_warning('暂时没有可打开的记录。')
 
     def _verify_upgrade(self):
@@ -552,6 +656,7 @@ class ReplacePage(QWidget):
         from config import DATA_DIR
 
         if not (Path(DATA_DIR) / 'media_upgrades' / 'latest.json').exists():
+            self.stats.setText('暂无上次记录，请先预览配对。')
             self.log_panel.log_warning(
                 '还没有保存过快照。预览配对后选择「审阅并替换…」。')
             return
@@ -591,9 +696,17 @@ class ReplacePage(QWidget):
             if result.get('error'):
                 self.log_panel.log_error(result['error'])
         elif phase == 'verify':
-            self._render_rows(result.get('rows', []))
-            attention = sum(row.get('status') != 'verified' for row in result.get('rows', []))
-            self.stats.setText(f'继承验证：{attention} 项待人工审阅；快照保留。' if attention else '已验证原条目身份、元数据及已快照用户状态一致。')
+            rows = result.get('rows', [])
+            self._render_rows(rows)
+            verified = sum(r.get('status') == 'verified' for r in rows)
+            local = sum(bool(r.get('local_verified')) for r in rows)
+            if not rows:
+                self.stats.setText("没有可核对的记录，请检查快照。")
+            elif all(r.get("local_only") and r.get("local_verified") for r in rows):
+                self.stats.setText(f"本地视频和关联文件核对通过 {local} 项。未配置服务器，无法验证观看状态。")
+            else:
+                self.stats.setText(f"本地文件核对通过 {local}/{len(rows)} · 服务器继承核对通过 "
+                                   f"{verified}/{len(rows)} · 待人工处理 {len(rows) - verified} 项。")
         elif phase == 'reload':
             self._prepared = result['prepared']
             self._prepared_context = context
@@ -604,18 +717,34 @@ class ReplacePage(QWidget):
             self.stats.setText('上次继承快照已载入，仅用于验证；再次替换请重新预览并保存快照。')
         self._sync_buttons()
 
+    def _accept_new_queue(self):
+        if not (self.list_restored.count() or self.list_library.count()):
+            return True
+        return QMessageBox.question(
+            self, "更换配对清单",
+            "视频版本管理中已有文件。要清空当前配对清单并接收新文件吗？磁盘上的文件不会改动。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) == QMessageBox.Yes and not busy(self)
+
     def receive_originals(self, paths):
         if busy(self):
             self.log_panel.log_warning('当前任务仍在运行，原文件未加入；请停止或等待后重试。')
-            return
+            return False
+        if not paths:
+            return False
+        if self._generic() and list(dict.fromkeys(paths)) == self.list_library.get_all_paths():
+            return True
+        if not self._accept_new_queue():
+            return False
         self._clear()
         self.match_mode.setCurrentIndex(self.match_mode.findData('upgrade'))
         self._add_to_library(paths)
+        self.stats.setText("已接收原文件。请在左侧添加本地新版本。")
         self.log_panel.log('已将原视频加入版本管理队列；仅加入队列，尚未替换。请手动加入已下载的本地新版本。')
 
     def receive_outputs(self, restored, originals, *, mode='restored'):
-        if busy(self):
-            return
+        if busy(self) or not restored or not self._accept_new_queue():
+            return False
         self._clear()
         self.match_mode.setCurrentIndex(max(0, self.match_mode.findData(mode)))
         self._add_to_restored(restored)
@@ -623,19 +752,27 @@ class ReplacePage(QWidget):
         self._preview()
 
     def receive_candidates(self, candidates, originals):
-        self.receive_outputs(candidates, originals, mode='release')
+        if len(candidates) > 1 or len(originals) > 1:
+            # Batch handoffs use the no-hash preview. Do not hash many full
+            # videos or prepare inheritance snapshots before explicit review.
+            if busy(self) or not candidates or not originals or not self._accept_new_queue():
+                return False
+            self._clear()
+            self.match_mode.setCurrentIndex(self.match_mode.findData("upgrade"))
+            self._add_to_restored(candidates)
+            self._add_to_library(originals)
+            return True
+        return self.receive_outputs(candidates, originals, mode='release')
 
     def _add_to_restored(self, paths):
         if busy(self):
             return
-        for path in paths:
-            self.list_restored.add_item(os.path.basename(path) or path, path)
+        self.list_restored.add_items((os.path.basename(path) or path, path) for path in paths)
 
     def _add_to_library(self, paths):
         if busy(self):
             return
-        for path in paths:
-            self.list_library.add_item(os.path.basename(path) or path, path)
+        self.list_library.add_items((os.path.basename(path) or path, path) for path in paths)
 
     def _start(self):
         if busy(self, mutating=True):
@@ -662,24 +799,33 @@ class ReplacePage(QWidget):
                     rows=rows, notes='\n'.join(notes)) and self._prepared_context == self._context():
                 self._run_upgrade('execute', self._prepared)
             return
-        if not self._plan or any(row['status'] != 'ready' for row in self._plan):
+        if not self._plan or any(row['status'] not in _UPGRADE_RUNNABLE for row in self._plan):
             return
+        context = self._context()
+        sync_note = ('兼容模式将同步状态标签。' if self.cfg.sync_uncensored_tags
+                     else '已关闭标签同步，仅替换文件。')
+        if any(row.get("convert_container") for row in self._plan):
+            sync_note += '封装不同的文件将先无损转封装。'
         if not ScrollableListDialog.ask(
                 self, title='确认兼容替换计划',
                 headline=f'将替换 {len(self._plan)} 个文件，清单如下：',
                 rows=self._plan,
-                notes='兼容模式会运行原有恢复视频元数据同步。原件保留备份。'):
+                notes=sync_note + '原件保留备份。成功后新版本文件将移入原路径。'):
+            return
+        if context != self._context() or not self._plan:
+            self.log_panel.log_warning('输入或设置已变更，请重新预览配对。')
             return
         self._worker = ReplaceWorker(self.list_restored.get_all_paths(), self.list_library.get_all_paths(), self.cfg.restored_suffix_marker, deepcopy(self.cfg))
         self._worker.plan = deepcopy(self._plan)
         self._worker.log.connect(self.log_panel.log)
         self._worker.finished.connect(self._on_finished)
-        start_task(self, self._worker)
-        self.btn_stop.setEnabled(True)
+        self.btn_stop.setEnabled(start_task(self, self._worker))
 
     def _stop(self):
+        self._preview_timer.stop()
         if self._worker and self._worker.isRunning():
             self._worker.stop()
+            self.stats.setText("已请求停止，等待安全收尾。")
             self.log_panel.log_warning('已请求停止；正在等待安全检查或回滚完成。')
             self.btn_start.setEnabled(False)
 
@@ -699,7 +845,9 @@ class ReplacePage(QWidget):
         self.list_restored.clear()
         self.list_library.clear()
         self.log_panel.clear()
-        self.stats.setText('')
+        self.results.setCurrentWidget(self.pairs)
+        self.stats.setText('分别加入本地新版本和媒体库原文件，再预览配对。')
 
     def shutdown(self):
+        self._preview_timer.stop()
         stop_page(self)

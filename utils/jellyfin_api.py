@@ -112,6 +112,8 @@ def _iter_items(server: str, api_key: str, log: Optional[Callable[[str], None]] 
     """分页遍历指定视频类型；原调用默认保留 Movie/Video 范围。"""
     start = 0
     step = 500
+    from utils.media_server import checked_item_page
+    seen, total = set(), None
     while True:
         if should_stop and should_stop():
             return
@@ -123,12 +125,11 @@ def _iter_items(server: str, api_key: str, log: Optional[Callable[[str], None]] 
         code, data = _req("GET", f"{_base(server)}/Items?{params}", api_key, timeout=30)
         if code != 200 or not isinstance(data, dict):
             raise JellyfinError(f"读取条目失败 HTTP {code}")
-        items = data.get("Items", []) or []
-        total = data.get("TotalRecordCount", start + len(items))
+        items, total = checked_item_page(data, start, total, seen, JellyfinError)
         yield items
+        start += len(items)
         if log:
-            log(f"扫描条目 {min(start + step, total)}/{total}")
-        start += step
+            log(f"扫描条目 {start}/{total}")
         if start >= total or not items:
             break
 
@@ -169,7 +170,7 @@ def update_tags_genres(server: str, api_key: str, item_id: str,
         return False
     code, item = _req("GET", f"{_base(server)}/Users/{uid}/Items/{item_id}",
                       api_key, timeout=20)
-    if code != 200 or not isinstance(item, dict):
+    if code != 200 or not isinstance(item, dict) or str(item.get("Id")) != str(item_id):
         return False
     if validate_item and not validate_item(item):
         return False
@@ -204,7 +205,24 @@ def update_tags_genres(server: str, api_key: str, item_id: str,
         before_post()
     code2, _ = _req("POST", f"{_base(server)}/Items/{item_id}", api_key,
                     body=item, timeout=25)
-    return code2 in (200, 204)
+    if code2 not in (200, 204):
+        return False
+    # A proxy or server can acknowledge an update without applying it. Read
+    # back changed fields. Order and unrelated concurrent additions can differ.
+    code, actual = _req("GET", f"{_base(server)}/Users/{uid}/Items/{item_id}", api_key, timeout=20)
+    if code != 200 or not isinstance(actual, dict) or str(actual.get("Id")) != str(item_id):
+        return False
+    for field, before in (("Tags", old_tags), ("Genres", old_genres)):
+        wanted = set(item[field])
+        if set(before) == wanted:
+            continue
+        returned = actual.get(field)
+        if not isinstance(returned, list):
+            return False
+        observed = set(returned)
+        if not wanted <= observed or (set(before) - wanted) & observed:
+            return False
+    return True
 
 
 def scan_dirty(server: str, api_key: str,
@@ -264,7 +282,7 @@ def apply_clean(server: str, api_key: str, dirty: list[dict],
         else:
             it["status"] = "uncertain" if it.get("status") == "prepared" else "failed"
             if log:
-                log(f"  ⚠️ 更新失败: {(it['name'] or it['path'])[:30]}")
+                log(f"  ⚠️ 更新或回读验证失败: {(it['name'] or it['path'])[:30]}")
         if backup_path:
             save_dirty_backup(dirty, backup_path, server=server)
     return ok
@@ -349,7 +367,7 @@ def execute_clean_plan(server, api_key, plan, backup_path, *, refresh=True, shou
             save_dirty_backup(dirty, backup, server=server)
             cleaned = apply_clean(server, api_key, dirty, log=log, should_stop=should_stop, backup_path=backup)
             if not cancelled() and cleaned != len(dirty):
-                error = f"部分清洗未完成：成功{cleaned}/{len(dirty)}；备份已保留"
+                error = f"部分清洗未完成：成功{cleaned}/{len(dirty)}，其余写入或回读未确认。备份已保留"
             if refresh and not cancelled() and cleaned:
                 ok, message = refresh_library(server, api_key)
                 if log:
@@ -360,6 +378,7 @@ def execute_clean_plan(server, api_key, plan, backup_path, *, refresh=True, shou
         cleaned = sum(row.get("status") == "applied" for row in dirty)
         error = str(exc)
     return {"scanned": len(dirty), "cleaned": cleaned, "backup": backup, "error": error,
+            "outcomes": [row.get("status", "planned") for row in dirty if isinstance(row, dict)],
             "empty": not dirty and not cancelled(), "cancelled": cancelled(),
             "status": "cancelled" if cancelled() else ("failed" if error else "succeeded")}
 
@@ -376,7 +395,7 @@ def execute_restore_plan(server, api_key, backup_path, *, refresh=True, should_s
                        or row["status"] in ("applied", "prepared", "uncertain")]
             restored = restore_backup(server, api_key, targets, log=log, should_stop=should_stop)
             if not cancelled() and restored != len(targets):
-                error = f"部分回滚未完成：成功{restored}/{len(targets)}；备份已保留"
+                error = f"部分回滚未完成：成功{restored}/{len(targets)}，其余写入或回读未确认。备份已保留"
             if refresh and not cancelled() and restored:
                 ok, message = refresh_library(server, api_key)
                 if log:

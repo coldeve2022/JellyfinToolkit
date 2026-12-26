@@ -68,13 +68,13 @@ def drives() -> list:
     return out
 
 
-def exe_in_dir(directory, exe_names: Iterable[str], max_depth: int = 1) -> Optional[Path]:
+def exe_in_dir(directory, exe_names: Iterable[str], max_depth: int = 1, *, should_stop=None) -> Optional[Path]:
     """在 ``directory`` 里找指定的可执行文件（默认也看一层子目录）。
 
     解压出来多套一层目录是最常见的情况（``lada-v0.11.0_windows_nvidia\\`` 里
     往往还有一层），所以默认就多找一层，而不是要求用户必须填到那一层。
     """
-    if not directory:
+    if not directory or (should_stop and should_stop()):
         return None
     base = Path(directory)
     if base.is_file():
@@ -86,7 +86,9 @@ def exe_in_dir(directory, exe_names: Iterable[str], max_depth: int = 1) -> Optio
     def _look(d: Path) -> Optional[Path]:
         try:
             with os.scandir(d) as entries:
-                for entry in entries:
+                for index, entry in enumerate(entries):
+                    if index % 128 == 0 and should_stop and should_stop():
+                        return None
                     # Match names first. A media directory may contain tens of
                     # thousands of videos; none need a separate file stat.
                     if entry.name.lower() in names and entry.is_file():
@@ -96,15 +98,21 @@ def exe_in_dir(directory, exe_names: Iterable[str], max_depth: int = 1) -> Optio
         return None
 
     hit = _look(base)
-    if hit or max_depth <= 0:
+    if hit or max_depth <= 0 or (should_stop and should_stop()):
         return hit
     try:
         with os.scandir(base) as entries:
-            children = [Path(entry.path) for entry in entries
-                        if entry.name.lower() not in SKIP_DIR_NAMES and entry.is_dir()]
+            children = []
+            for index, entry in enumerate(entries):
+                if index % 128 == 0 and should_stop and should_stop():
+                    return None
+                if entry.name.lower() not in SKIP_DIR_NAMES and entry.is_dir():
+                    children.append(Path(entry.path))
     except OSError:
         return None
     for child in children:
+        if should_stop and should_stop():
+            return None
         hit = _look(child)
         if hit:
             return hit
@@ -122,8 +130,8 @@ def _container_like(name: str) -> bool:
 
 
 def find_executable(exe_names, keywords, *, configured: str = "",
-                    extra_dirs: Optional[list] = None, time_budget: float = 12.0,
-                    log=None) -> dict:
+                    extra_dirs: Optional[Iterable] = None, time_budget: float = 12.0,
+                    log=None, should_stop=None) -> dict:
     """查找可执行文件，返回**结果 + 搜索过程**。
 
     返回值：``{"path", "source", "scanned", "elapsed", "stopped_early"}``
@@ -142,28 +150,37 @@ def find_executable(exe_names, keywords, *, configured: str = "",
                 pass
 
     def expire() -> bool:
-        if time_budget and (time.monotonic() - started) > time_budget:
+        if (should_stop and should_stop()) or (time_budget and time.monotonic() - started > time_budget):
             stats["stopped_early"] = True
+            stats["elapsed"] = time.monotonic() - started
             return True
         return False
 
     # 1) 用户显式配置的（可以是 exe，也可以是它所在目录）
+    if expire():
+        return stats
     if configured:
         p = Path(str(configured).strip().strip('"'))
-        hit = exe_in_dir(p, exe_names)
+        hit = exe_in_dir(p, exe_names, should_stop=expire)
         if hit:
             stats.update(path=hit, source="设置里指定的位置",
                          elapsed=time.monotonic() - started)
             return stats
 
     # 2) 调用方给的额外目录 / 环境变量
+    if expire():
+        return stats
     for d in (extra_dirs or []):
-        hit = exe_in_dir(d, exe_names)
+        if expire():
+            return stats
+        hit = exe_in_dir(d, exe_names, should_stop=expire)
         if hit:
-            stats.update(path=hit, source="环境变量或调用方指定",
+            stats.update(path=hit, source=f"已知常见位置：{d}",
                          elapsed=time.monotonic() - started)
             return stats
 
+    if expire():
+        return stats
     names = tuple(exe_names)
     for root in drives():
         if expire():
@@ -181,13 +198,13 @@ def find_executable(exe_names, keywords, *, configured: str = "",
                 break
             # 3a) 名字含关键词 → 这里最可能（lada-0.11.0 / faster_whisper_...）
             if _keyword_hit(d1.name, keywords):
-                hit = exe_in_dir(d1, names, max_depth=2)
+                hit = exe_in_dir(d1, names, max_depth=2, should_stop=expire)
                 if hit:
                     stats.update(path=hit, source=f"按名称找到：{d1}",
                                  elapsed=time.monotonic() - started)
                     return stats
                 continue
-            hit = exe_in_dir(d1, names, max_depth=0)
+            hit = exe_in_dir(d1, names, max_depth=0, should_stop=expire)
             if hit:
                 stats.update(path=hit, source=f"按名称找到：{d1}",
                              elapsed=time.monotonic() - started)
@@ -206,7 +223,7 @@ def find_executable(exe_names, keywords, *, configured: str = "",
                 if expire():
                     break
                 # 既然已经进到"工具目录"里了，就逐个子目录看过再走
-                hit = exe_in_dir(d2, names, max_depth=1)
+                hit = exe_in_dir(d2, names, max_depth=1, should_stop=expire)
                 if hit:
                     stats.update(path=hit, source=f"按名称找到：{d2}",
                                  elapsed=time.monotonic() - started)

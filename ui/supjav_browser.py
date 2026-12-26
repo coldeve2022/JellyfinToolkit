@@ -32,6 +32,30 @@ def _debug(message: str) -> None:
         print(message, file=sys.stderr, flush=True)
 
 
+def _configure_webengine():
+    """Only resolve the browser proxy when Chromium is actually requested.
+
+    The fallback can probe multiple loopback ports. Do this before the first
+    WebEngine import, never when registering the lazy browser reader at startup.
+    """
+    if str(os.environ.get("JELLYFIN_TOOLKIT_WEBENGINE_NO_SANDBOX", "")).strip().lower() in {
+            "1", "true", "yes", "on"}:
+        os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
+    flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "").strip()
+    if offline() or "--proxy-server" in flags:
+        return
+    try:
+        from censor.releases.transport import detect_proxy
+        from config import ToolkitConfig
+
+        proxy = detect_proxy(ToolkitConfig.load().release_proxy or "")
+    except (OSError, ValueError):
+        _debug("无法读取浏览器代理，保留系统设置")
+        return
+    if proxy:
+        os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = f"{flags} --proxy-server={proxy}".strip()
+
+
 def _target_key(url: str):
     """比较"是不是同一个目标"，忽略 Cloudflare 追加的 __cf_chl_* 与参数顺序。"""
     parsed = urlsplit(url)
@@ -116,6 +140,7 @@ class SupjavBrowserSession(QObject):
     def _ensure_page(self):
         if self._page is not None:
             return
+        _configure_webengine()
         from PySide6.QtWebEngineCore import (QWebEngineProfile, QWebEnginePage,
             QWebEngineSettings, QWebEngineUrlRequestInterceptor, QWebEngineUrlRequestInfo)
         from PySide6.QtWebEngineWidgets import QWebEngineView

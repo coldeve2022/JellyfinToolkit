@@ -173,7 +173,8 @@ def classify_bucket(name: str, path: str, num: Optional[str], type_full: str) ->
 
 
 def _readonly_conn(db_path: str) -> sqlite3.Connection:
-    return sqlite3.connect(f"file:{Path(db_path).resolve()}?mode=ro", uri=True)
+    # '#' and '%' belong to the filename, not a SQLite URI fragment or escape.
+    return sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
 
 
 # ── 数据库架构探测 ──────────────────────────────────────────
@@ -462,6 +463,27 @@ def _dir_listing(directory: str, cache: Optional[dict] = None) -> Optional[list]
     return files
 
 
+def _cover_index(files):
+    """Build once per scan, preserving the existing filename and CD preferences."""
+    candidates = [f for f in files if f.lower().endswith(_COVER_EXT)]
+    keep = [f for f in candidates if not any(k in f.lower() for k in _COVER_EXCLUDE)] or candidates
+    lookup = {}
+    normalized = []
+    # Long directories get an inverted index. Every substring match must also
+    # contain the final four characters; verify the full number after lookup.
+    indexed = len(keep) > 64
+    for name in keep:
+        base = re.sub(r"[\s._\-]+", "", os.path.splitext(name)[0].upper())
+        entry = (name, base)
+        normalized.append(entry)
+        if indexed:
+            for chunk in {base[i:i+4] for i in range(len(base) - 3)}:
+                lookup.setdefault(chunk, []).append(entry)
+    fallback = next((f for generic in ("folder.jpg", "poster.jpg", "cover.jpg", "fanart.jpg")
+                     for f in keep if f.lower() == generic), None)
+    return normalized, lookup, fallback or (keep[0] if len(keep) == 1 else None)
+
+
 def find_cover(video_path: str, num: Optional[str] = None,
                cd_index: Optional[int] = None,
                cache: Optional[dict] = None) -> Optional[str]:
@@ -485,30 +507,23 @@ def find_cover(video_path: str, num: Optional[str] = None,
     if not video_path:
         return None
     d = os.path.dirname(video_path)
-    if not d or not os.path.isdir(d):
+    if not d:
         return None
-    files = _dir_listing(d, cache)
-    if files is None:
+    key = ("covers", d)
+    index = cache.get(key) if cache is not None else None
+    if index is None:
+        index = _cover_index(_dir_listing(d, cache) or ())
+        if cache is not None:
+            cache[key] = index
+    normalized, lookup, fallback = index
+    if not normalized:
         return None
-    cands = [f for f in files if f.lower().endswith(_COVER_EXT)]
-    if not cands:
-        return None
-    # 排除干扰图
-    keep = [f for f in cands if not any(k in f.lower() for k in _COVER_EXCLUDE)]
-    if not keep:
-        keep = cands
 
     # 1) 番号匹配
     if num:
         norm = re.sub(r"[\s._\-]+", "", num.upper())
-        # 去掉文件名后缀里最常见的干扰（-poster、_破解、空白等）再比对番号前缀
-        def _norm_base(f: str) -> str:
-            return re.sub(r"[\s._\-]+", "", os.path.splitext(f)[0].upper())
-        postered = []
-        for f in keep:
-            b = _norm_base(f)
-            if norm in b or b.startswith(norm):
-                postered.append((f, b))
+        rows = lookup.get(norm[-4:], ()) if lookup and len(norm) >= 4 else normalized
+        postered = [(f, base) for f, base in rows if norm in base]
         if postered:
             # 明确含 cd 后缀的单独一组
             def _is_cd(f: str) -> bool:
@@ -528,16 +543,7 @@ def find_cover(video_path: str, num: Optional[str] = None,
             # 只有 cd 版 → 兜底取第一张
             return os.path.join(d, sorted(f for f, _ in postered)[0])
 
-    # 2) 通用名
-    for generic in ("folder.jpg", "poster.jpg", "cover.jpg", "fanart.jpg"):
-        for f in keep:
-            if f.lower() == generic:
-                return os.path.join(d, f)
-
-    # 3) 唯一候选兜底
-    if len(keep) == 1:
-        return os.path.join(d, keep[0])
-    return None
+    return os.path.join(d, fallback) if fallback else None
 
 
 # Jellyfin BaseItemImageInfos.ImageType 的语义（0=主封面Primary 2=fanart背景 5=截图缩略图）
@@ -762,6 +768,7 @@ def _collect_ef(
             "SELECT m.ItemId, p.Name FROM PeopleBaseItemMap m "
             "JOIN Peoples p ON p.Id = m.PeopleId"
         ):
+            _check_cancel(should_stop)
             actors_map[item_id].append(name)
 
         # 3. UserData 行为（单用户）
@@ -775,6 +782,7 @@ def _collect_ef(
             (selected_user,) if selected_user is not None else (),
         ) if known else []
         for r in ud_rows:
+            _check_cancel(should_stop)
             item_id, fav, pc, played, pos, last, rating = r
             behavior_map[item_id] = {
                 "is_favorite": bool(fav),
@@ -814,6 +822,8 @@ def _collect_ef(
     # 同一目录里的条目共用一份列举结果（库在网络盘上时这是扫描速度的关键）
     listing_cache: dict = {}
     selector = MediaFilter(listing_cache=listing_cache)
+    source_identity = "db:" + os.path.normcase(str(db_path.resolve()))
+    viewer = _guid_str(selected_user) if known else ""
     for i, row in enumerate(rows):
         item_id, name, path, year, genres, tags, studios, size, type_full, extra, virtual, primary, deleted = row
         _check_cancel(should_stop)
@@ -824,8 +834,11 @@ def _collect_ef(
         if not selector.accept(path, item_id=item_id, type_full=type_full, extra_type=extra,
                                is_virtual=virtual, is_deleted=deleted):
             continue
+        # Keep raw SQLite keys for the joins above, then use the same text
+        # identity as the legacy collector, UI role data and feedback store.
         items.append(build_item(
-            item_id=item_id, name=name, path=path, type_full=type_full,
+            item_id=_guid_str(item_id) if not isinstance(item_id, str) else item_id,
+            name=name, path=path, type_full=type_full,
             year=year,
             genres=_split_csv(genres), tags=_split_csv(tags),
             studios=_split_csv(studios),
@@ -834,8 +847,7 @@ def _collect_ef(
             # 封面优先级：服务器主封面(ImageType=0 刮削海报) > 视频目录 sidecar 盲猜
             cover=cover_map.get(item_id),
             behavior=behavior_map.get(item_id, {}) | {"behavior_known": known,
-                "behavior_user_id": _guid_str(selected_user) if known and selected_user is not None else "",
-                "source_identity": "db:" + os.path.normcase(str(db_path.resolve()))},
+                "behavior_user_id": viewer, "source_identity": source_identity},
             listing_cache=listing_cache,
             extra_type=extra, is_virtual=virtual, is_deleted=deleted,
             primary_version_id=primary,
@@ -918,6 +930,7 @@ def _collect_legacy(
                                     + (" WHERE UserId=?" if selected_user is not None else ""),
                                     (selected_user,) if selected_user is not None else ()) if known else []
                 for r in ud_rows:
+                    _check_cancel(should_stop)
                     rec = dict(zip(pick, r))
                     iid = _guid_str(rec.get("itemId"))
                     if not iid:
@@ -947,6 +960,8 @@ def _collect_legacy(
     listing_cache: dict = {}
     from utils.media_filter import MediaFilter
     selector = MediaFilter(listing_cache=listing_cache)
+    source_identity = "db:" + os.path.normcase(str(db_path.resolve()))
+    viewer = _guid_str(selected_user) if known else ""
     for i, row in enumerate(rows):
         _check_cancel(should_stop)
         item_id = _guid_str(row[pos["guid"]])
@@ -1004,8 +1019,7 @@ def _collect_legacy(
             actors=[],          # 传统架构的演员在 People 关联表里，结构随版本变化，不做猜测
             size=size,
             behavior=behavior_map.get(item_id, {}) | {"behavior_known": known,
-                "behavior_user_id": _guid_str(selected_user) if known and selected_user is not None else "",
-                "source_identity": "db:" + os.path.normcase(str(db_path.resolve()))},
+                "behavior_user_id": viewer, "source_identity": source_identity},
             listing_cache=listing_cache,
             extra_type=extra, is_virtual=virtual, is_deleted=deleted,
             location_type=location, primary_version_id=primary,
@@ -1035,18 +1049,30 @@ def collect_library(
 
     需要"本地数据库 or 服务器 API 二选一"的统一入口，请用 ``utils.library_source``。
     """
+    # At most one delivery per percentage point, not one Qt event per item.
+    on_progress, last = progress, 0
+
+    def report(percent):
+        nonlocal last
+        if on_progress and percent > last:
+            last = percent
+            on_progress(percent)
+
     schema = detect_db_schema(db_path)
     if schema == SCHEMA_LEGACY:
-        return _collect_legacy(db_path, log=log, progress=progress,
-                               should_stop=should_stop,
-                               exclude_keywords=exclude_keywords, user_id=user_id)
+        collector = _collect_legacy
+    else:
+        collector = _collect_ef
     if schema == SCHEMA_UNKNOWN and Path(db_path).exists():
         raise ValueError(
             f"无法识别的数据库架构（既没有 BaseItems 也没有 TypedBaseItems）：{db_path}\n"
             "· Jellyfin 请指向数据目录下的 jellyfin.db（10.11+）或 library.db（10.10 及更早）；\n"
             "· Emby 的库文件结构随版本变化较大，建议在设置里把「库数据来源」改成「服务器 API」。")
-    return _collect_ef(db_path, log=log, progress=progress,
-                        should_stop=should_stop, exclude_keywords=exclude_keywords, user_id=user_id)
+    result = collector(db_path, log=log, progress=report if on_progress else None,
+                       should_stop=should_stop, exclude_keywords=exclude_keywords, user_id=user_id)
+    _check_cancel(should_stop)
+    report(100)
+    return result
 
 
 def summarize(items: list[Item]) -> dict:

@@ -70,8 +70,9 @@ def main():
         import runpy
 
         runpy.run_path(os.path.join(_HERE, "main.py"), run_name="__main__")
-    except SystemExit:
-        pass
+    except SystemExit as exc:
+        # A rejected/cancelled profile must not be reported as a successful start.
+        return exc.code
     except BaseException:  # noqa: BLE001 - 启动期任何错误都要让人看见
         _report("启动失败", "程序在启动阶段出错了，把这段内容发给我即可定位。",
                 traceback.format_exc())

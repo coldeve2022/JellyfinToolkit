@@ -10,66 +10,74 @@ from typing import Any
 
 DARK: dict[str, Any] = {
     "name": "深色",
-    # 主色
-    "accent": "#4FC3F7",
-    "accent_hover": "#29B6F6",
-    "accent_dark": "#0288D1",
-    "success": "#66BB6A",
-    "warning": "#FFA726",
-    "danger": "#EF5350",
-    # 背景层级
-    "bg_darkest": "#0D1117",  # 侧边栏
-    "bg_dark": "#161B22",  # 主背景
-    "bg_card": "#21262D",  # 卡片/面板
-    "bg_hover": "#30363D",  # 悬停
-    "bg_input": "#0D1117",  # 输入框
-    "border": "#30363D",  # 边框
-    # 文字
-    "text_primary": "#E6EDF3",
-    "text_secondary": "#8B949E",
-    "text_muted": "#484F58",
-    # 组件专属
-    "title_color": "#4FC3F7",
-    "logo_color": "#4FC3F7",
-    "selection_text": "#0D1117",  # 强调按钮上的文字色
+    "accent": "#77D5FF",
+    "accent_hover": "#A2E4FF",
+    "accent_dark": "#2156A8",
+    "success": "#66E5BB",
+    "warning": "#FFD187",
+    "danger": "#FF929C",
+    "bg_darkest": "#0C1629",
+    "bg_dark": "#101B2C",
+    "bg_card": "#192940",
+    "bg_hover": "#263C56",
+    "bg_input": "#0C192B",
+    "border": "#354A63",
+    "text_primary": "#F0F6FF",
+    "text_secondary": "#BECCE1",
+    "text_muted": "#A0B3CC",
+    "title_color": "#F4F8FF",
+    "logo_color": "#EBF6FF",
+    "selection_text": "#061A2C",
+    "rail_top": "#142F48",
+    "rail_bottom": "#1D2343",
+    "glass_top": "#213650",
+    "glass_edge": "#405775",
+    "lens": "#68D5FF",
+    "iris": "#A6A1FF",
+    "scroll_thumb": "#627993",
+    "progress": "#26587A",
 }
 
 LIGHT: dict[str, Any] = {
     "name": "浅色",
-    # 主色（GitHub Light 风格）
-    "accent": "#0969DA",
-    "accent_hover": "#0A56B0",
-    "accent_dark": "#0550AE",
-    "success": "#1A7F37",
-    "warning": "#9A6700",
-    "danger": "#CF222E",
-    # 背景层级
-    "bg_darkest": "#F6F8FA",  # 侧边栏
-    "bg_dark": "#FFFFFF",  # 主背景
-    "bg_card": "#F6F8FA",  # 卡片/面板
-    "bg_hover": "#E8ECEF",  # 悬停
-    "bg_input": "#FFFFFF",  # 输入框
-    "border": "#D0D7DE",  # 边框
-    # 文字
-    "text_primary": "#1F2328",
-    "text_secondary": "#59636E",
-    "text_muted": "#8C959F",
-    # 组件专属
-    "title_color": "#0969DA",
-    "logo_color": "#0969DA",
-    "selection_text": "#FFFFFF",  # 强调按钮上的文字色
+    "accent": "#145BC5",
+    "accent_hover": "#144BA6",
+    "accent_dark": "#144BA6",
+    "success": "#066749",
+    "warning": "#854D00",
+    "danger": "#AE253D",
+    "bg_darkest": "#E2ECFB",
+    "bg_dark": "#F0F5FC",
+    "bg_card": "#FAFCFF",
+    "bg_hover": "#DFEBFA",
+    "bg_input": "#FFFFFF",
+    "border": "#BFCEE3",
+    "text_primary": "#132540",
+    "text_secondary": "#415671",
+    "text_muted": "#526781",
+    "title_color": "#10264B",
+    "logo_color": "#143873",
+    "selection_text": "#FFFFFF",
+    "rail_top": "#D2EDFA",
+    "rail_bottom": "#E4E4FB",
+    "glass_top": "#FFFFFF",
+    "glass_edge": "#FFFFFF",
+    "lens": "#1870DD",
+    "iris": "#6D67E0",
+    "scroll_thumb": "#778FAC",
+    "progress": "#9DCBFC",
 }
 
-THEMES: dict[str, dict] = {"dark": DARK, "light": LIGHT}
+THEMES: dict[str, dict] = {"light": LIGHT, "dark": DARK}
 
 # 当前主题（模块级状态）
-_current = "dark"
+_current = "light"
 
 
 def set_current(name: str) -> None:
-    """设置当前主题名，非法值回退 dark。"""
+    """设置当前主题名，非法值回退浅色。"""
     global _current
-    _current = name if name in THEMES else "dark"
+    _current = name if name in THEMES else "light"
 
 
 def get_theme_name() -> str:
@@ -86,7 +94,7 @@ def theme(name: str | None = None) -> dict:
         主题 token 字典
     """
     if name:
-        return THEMES.get(name, DARK)
+        return THEMES.get(name, LIGHT)
     return THEMES[_current]
 
 

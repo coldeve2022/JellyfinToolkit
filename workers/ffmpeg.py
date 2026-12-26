@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json  # noqa: F401 - legacy callers patch this shared module object
+import math
 import os
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from PySide6.QtCore import QThread, Signal
+from workers.media_source import MediaSource
 
 
 def _creationflags() -> int:
@@ -115,25 +117,48 @@ def check_hwaccel_available(accel: str, ffmpeg: Optional[str] = None) -> bool:
 
 
 class FFprobeAnalyzer(QThread):
-    """异步分析单个视频文件（包装 analyze_video 纯函数）。"""
+    """Keep the whole scan under one cancellable task, including a single input."""
 
     result = Signal(str, dict)  # 文件路径, 分析结果
-    finished = Signal()
+    task_status = Signal(object)
+    log = Signal(str)
 
-    def __init__(self, file_path: str | Path, parent=None):
+    def __init__(self, file_path: str | Path | list[str], parent=None):
         super().__init__(parent)
-        self.file_path = str(file_path)
+        self._files = list(file_path) if isinstance(file_path, list) else [str(file_path)]
+        self.file_path = self._files[0] if self._files else ""
         self._stopped = False
+        self.stats = {"failed": 0}
 
     def stop(self) -> None:
         self._stopped = True
 
     def run(self) -> None:
-        if self._stopped:
-            self.finished.emit()
-            return
-        info = analyze_video(self.file_path)
-        self.result.emit(self.file_path, info)
+        from utils.task_progress import BatchProgress
+
+        batch = BatchProgress(len(self._files), "视频检测", self.task_status.emit)
+        for path in self._files:
+            if self._stopped:
+                break
+            name = Path(path).name
+            batch.start(name)
+            try:
+                video = MediaSource(path)
+                info = analyze_video(path)
+                video.verify()
+                info["media_stamp"] = video.stamp
+            except Exception as exc:
+                info = {"probe_failed": True, "error": str(exc)}
+            if self._stopped:
+                break
+            failed = bool(info.get("probe_failed"))
+            if failed:
+                self.stats["failed"] += 1
+                message = f"无法检测 {name}：{info.get('error') or '探测失败'}"
+                self.stats.setdefault("error", message)
+                self.log.emit(message)
+            self.result.emit(path, info)
+            batch.finish(not failed)
 
 
 # ───────────────────────── 修复/转码 Worker ─────────────────────────
@@ -150,6 +175,7 @@ class FFmpegRepairWorker(QThread):
 
     log = Signal(str)
     progress = Signal(int)  # 进度百分比
+    task_status = Signal(object)
     file_done = Signal(str, bool)  # 文件路径, 是否成功
     finished = Signal()
 
@@ -238,61 +264,48 @@ class FFmpegRepairWorker(QThread):
         return getattr(self, "_ffmpeg", None) or _ffmpeg_path()
 
     def run(self) -> None:
-        if not _ffmpeg_path():
-            self.log.emit(
-                "❌ 未找到 ffmpeg，请安装 FFmpeg 并加入系统 PATH，"
-                "或在「设置 → 外部工具」里指定 ffmpeg 可执行文件路径"
-            )
+        self.stats = {"repaired": 0, "transcoded": 0, "failed": 0, "skipped": 0}
+        try:
+            if not _ffmpeg_path():
+                raise RuntimeError("未找到 ffmpeg，请在「设置 → 外部工具」里指定可执行文件路径")
+            self._codec_resolved = False
+            self._run_queue()
+        except Exception as exc:
+            self.stats["error"] = str(exc) or type(exc).__name__
+            self.log.emit(f"❌ 视频任务中止：{self.stats['error']}")
+        finally:
             self.finished.emit()
-            return
 
-        self._resolve_codec()
+    def _run_queue(self):
+        from utils.task_progress import BatchProgress
+
         total = len(self._files)
-        stats = {"repaired": 0, "transcoded": 0, "failed": 0, "skipped": 0}
-
+        stats = self.stats
+        batch = BatchProgress(total, "视频修复转码", self.task_status.emit)
         for idx, fp in enumerate(self._files):
+            if self._paused:
+                batch.paused()
             while self._paused and not self._stopped:
                 self.msleep(200)
             if self._stopped:
                 return
 
             path = Path(fp)
-
-            # 小于阈值：跳过。已扫描(复用)模式下不逐条刷日志，避免刷屏
-            if self._min_size > 0:
-                try:
-                    too_small = path.stat().st_size < self._min_size
-                except OSError:
-                    too_small = True
-                if too_small:
-                    if self._log_skips or not self._precomputed:
-                        self.log.emit("  ⏭️ 文件过小，已跳过")
-                    stats["skipped"] += 1
-                    self.progress.emit(int((idx + 1) / total * 100))
-                    continue
-
-            # 已扫描 + 兼容正常 + 不刷日志 → 静默跳过（连"处理"行都不刷，避免像又在扫描）
-            pre_info = self._precomputed.get(os.path.normpath(str(path)))
-            if (
-                self._task_type == "auto"
-                and pre_info is not None
-                and not pre_info.get("is_corrupted")
-                and pre_info.get("is_compatible")
-                and not self._log_skips
-            ):
-                stats["skipped"] += 1
-                self.progress.emit(int((idx + 1) / total * 100))
-                continue
-
-            self.log.emit(f"[{idx + 1}/{total}] 处理: {path.name}")
-
-            if self._task_type == "auto":
-                self._auto_process(path, stats)
-            elif self._task_type == "repair":
-                self._do_repair(path, stats)
-            elif self._task_type == "transcode":
-                self._do_transcode(path, stats)
-
+            batch.start(path.name)
+            failed, skipped = stats["failed"], stats["skipped"]
+            try:
+                self._process_item(path, idx, total)
+            except OSError as exc:
+                stats["failed"] += 1
+                self.log.emit(f"文件处理失败：{path.name} · {exc}")
+                self.file_done.emit(str(path), False)
+            if sum(stats.values()) == idx:
+                if self._stopped:
+                    return
+                stats["failed"] += 1
+                self.log.emit(f"未收到处理结果，无法确认产物：{path.name}")
+                self.file_done.emit(str(path), False)
+            batch.finish(stats["failed"] == failed, skipped=stats["skipped"] > skipped)
             self.progress.emit(int((idx + 1) / total * 100))
 
         self.log.emit("─" * 50)
@@ -300,7 +313,37 @@ class FFmpegRepairWorker(QThread):
             f"处理完毕。修复: {stats['repaired']} | 转码: {stats['transcoded']} "
             f"| 跳过: {stats['skipped']} | 失败: {stats['failed']}"
         )
-        self.finished.emit()
+
+    def _process_item(self, path, idx, total):
+        stats = self.stats
+        if self._min_size > 0 and path.stat().st_size < self._min_size:
+            if self._log_skips or not self._precomputed:
+                self.log.emit("  ⏭️ 文件过小，已跳过")
+            stats["skipped"] += 1
+            return
+
+        # 已扫描 + 兼容正常 + 不刷日志 → 静默跳过。
+        pre_info = self._precomputed.get(os.path.normpath(str(path)))
+        if (
+            self._task_type == "auto"
+            and pre_info is not None
+            and not pre_info.get("probe_failed")
+            and not pre_info.get("is_corrupted")
+            and pre_info.get("is_compatible")
+            and not self._log_skips
+        ):
+            stats["skipped"] += 1
+            return
+
+        self.log.emit(f"[{idx + 1}/{total}] 处理: {path.name}")
+        if self._task_type == "auto":
+            self._auto_process(path, stats)
+        elif self._task_type == "repair":
+            self._do_repair(path, stats)
+        elif self._task_type == "transcode":
+            self._do_transcode(path, stats)
+        else:
+            raise ValueError(f"未知视频任务类型：{self._task_type}")
 
     def _auto_process(self, path: Path, stats: dict) -> None:
         """自动决策：损坏→修复；不兼容→转码；兼容→跳过。
@@ -310,6 +353,11 @@ class FFmpegRepairWorker(QThread):
         info = self._precomputed.get(os.path.normpath(str(path)))
         if info is None:
             info = analyze_video(path)
+        if info.get("probe_failed"):
+            stats["failed"] += 1
+            self.log.emit(f"  无法检测，未处理：{info.get('error') or '探测失败'}")
+            self.file_done.emit(str(path), False)
+            return
         if info["is_corrupted"]:
             self.log.emit(f"  🔧 检测到损坏，尝试修复: {info.get('error') or '结构异常'}")
             self._do_repair(path, stats)
@@ -326,24 +374,58 @@ class FFmpegRepairWorker(QThread):
 
     def _validate_output(self, source: Path, output: Path) -> tuple:
         from utils.merge import probe_part
-        from utils.merge_repair import validate_video_stream
+        from utils.proc import run_streaming
 
         probe = _ffprobe_path()
         if not probe:
             return False, "缺少 ffprobe，无法校验产物，已保留原文件"
         result = probe_part(probe, str(output))
-        if not result.ok or not result.video_codec or result.duration <= 0:
+        if (not result.ok or not result.video_codec or not math.isfinite(result.duration)
+                or result.duration <= 0):
             return False, "产物没有有效视频流/时长"
         original = probe_part(probe, str(source))
-        if original.ok and original.duration > 0:
-            if abs(result.duration - original.duration) > max(0.5, original.duration * 0.05):
+        if original.ok:
+            if (original.has_attached_pic and not result.has_attached_pic
+                    and source.suffix.lower() == output.suffix.lower()):
+                return False, "原件含嵌入封面，产物未保留封面，已拒绝替换原件"
+            if (original.duration > 0
+                    and abs(result.duration - original.duration) > max(0.5, original.duration * 0.05)):
                 return False, "产物时长与原文件不符"
-            for kind in ("audio", "subtitle"):
+            for kind in ("video", "audio", "subtitle"):
                 before = sum(s.get("codec_type") == kind for s in original.streams)
                 after = sum(s.get("codec_type") == kind for s in result.streams)
                 if before != after:
-                    return False, "产物丢失音轨/字幕轨"
-        return validate_video_stream(self._ffmpeg_bin(), str(output), timeout=self._timeout)
+                    return False, "产物的视频、音频或字幕轨道数量发生变化"
+            # Container duration can be held up by audio after the picture ends.
+            def video_lengths(probe):
+                for stream in probe.streams:
+                    if stream.get("codec_type") == "video":
+                        try:
+                            yield float(stream.get("duration"))
+                        except (ValueError, TypeError):
+                            yield None
+
+            for before, after in zip(video_lengths(original), video_lengths(result)):
+                if before and after is not None:
+                    tolerance = max(min(.5, before * .2), before * .05)
+                    if not math.isfinite(after) or abs(before - after) > tolerance:
+                        return False, "产物的视频轨时长与原文件不符"
+        # Remuxing with -c copy can succeed for packets whose picture data
+        # cannot be decoded. Decode the actual video and every audio stream.
+        decoded = run_streaming(
+            [self._ffmpeg_bin(), "-nostdin", "-v", "error", "-xerror", "-progress", "pipe:1",
+             "-i", str(output), "-map", "0:V", "-map", "0:a?", "-f", "null", "-"],
+            timeout=self._timeout, should_stop=lambda: self._stopped,
+            on_started=lambda process: setattr(self, "_current_process", process),
+        )
+        if decoded.get("stopped") or self._stopped:
+            return False, "校验已停止"
+        if decoded.get("code") != 0 or decoded.get("error"):
+            return False, decoded.get("error") or "产物解码失败"
+        frames = [line.partition("=")[2].strip() for line in decoded["lines"] if line.startswith("frame=")]
+        if not frames or not frames[-1].isdigit() or int(frames[-1]) == 0:
+            return False, "产物没有可解码的视频帧"
+        return True, ""
 
     def _process_video(self, path: Path, target: Path, repair: bool, stats: dict) -> None:
         import tempfile
@@ -355,13 +437,15 @@ class FFmpegRepairWorker(QThread):
             self.log.emit("目标 MP4 已存在，拒绝覆盖，请先审阅版本")
             self.file_done.emit(str(path), False)
             return
-        fd, temp_name = tempfile.mkstemp(
-            prefix="temp_repair_" if repair else "temp_transcode_",
-            suffix=target.suffix,
-            dir=target.parent,
-        )
-        os.close(fd)
-        temp = Path(temp_name)
+        precomputed = self._precomputed.get(os.path.normpath(str(path))) or {}
+        original = MediaSource(path, precomputed.get("media_stamp"))
+        # Skip hardware subprocesses entirely for healthy, excluded or
+        # unprobeable inputs. Resolve only once for the first real encode.
+        if not getattr(self, "_codec_resolved", False):
+            self._resolve_codec()
+            self._codec_resolved = True
+        if self._stopped:
+            return
         accel = ["-hwaccel", self._hw_accel] if self._hw_accel not in ("none", "") else []
         cmd = [self._ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-y"]
         if repair:
@@ -371,7 +455,7 @@ class FFmpegRepairWorker(QThread):
             "-i",
             str(path),
             "-map",
-            "0:v:0",
+            "0:V",
             "-map",
             "0:a?",
             "-map",
@@ -382,10 +466,17 @@ class FFmpegRepairWorker(QThread):
             "-c:a",
             "copy" if repair else "aac",
             "-c:s",
-            "copy",
+            "mov_text" if target.suffix.lower() == ".mp4" and target != path else "copy",
         ]
         if target.suffix.lower() == ".mp4":
             cmd += ["-movflags", "+faststart"]
+        fd, temp_name = tempfile.mkstemp(
+            prefix="temp_repair_" if repair else "temp_transcode_",
+            suffix=target.suffix,
+            dir=target.parent,
+        )
+        os.close(fd)
+        temp = Path(temp_name)
         cmd.append(str(temp))
         try:
             result = run_streaming(
@@ -401,13 +492,16 @@ class FFmpegRepairWorker(QThread):
                 raise OSError(
                     result["error"] or "\n".join(result["lines"][-5:]) or "FFmpeg 返回非零退出码"
                 )
+            original.verify()
             valid, why = self._validate_output(path, temp)
+            if self._stopped:
+                return
             if not valid:
                 raise OSError(why)
             installed = safe_replace(
                 temp,
                 target,
-                move_source=True,
+                validator=original.verify,
                 should_stop=lambda: self._stopped,
                 allow_overwrite=target == path,
                 kind="video_repair" if repair else "video_transcode",

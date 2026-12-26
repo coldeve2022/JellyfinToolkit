@@ -349,7 +349,7 @@ def _is_vfr(probe: PartProbe, tolerance: float = 0.02) -> bool:
     return abs(probe.fps - probe.r_fps) > max(0.05, probe.fps * tolerance)
 
 
-def probe_part(ffprobe: str, path: str, timeout: int = 120) -> PartProbe:
+def probe_part(ffprobe: str, path: str, timeout: int = 120, *, local_only=False) -> PartProbe:
     """用 ffprobe 探测单个视频文件，任何失败返回 ok=False。"""
     probe = PartProbe()
     try:
@@ -373,6 +373,8 @@ def probe_part(ffprobe: str, path: str, timeout: int = 120) -> PartProbe:
                 "json",
                 "-show_streams",
                 "-show_format",
+                *(["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,mpegts",
+                   "-probesize", "8388608", "-analyzeduration", "3000000"] if local_only else []),
                 str(path),
             ],
             capture_output=True,
@@ -914,10 +916,21 @@ def build_merge_plan(
     options: Optional[dict] = None,
     progress: Optional[Callable] = None,
     should_stop: Optional[Callable] = None,
+    *, automatic: bool = False,
 ) -> MergePlan:
     """扫描 → 分组 → probe → 去重 → 兼容性 → 状态。纯逻辑，可在后台线程调用。"""
     options = options or {}
     groups, unrecognized = group_by_number(paths)
+    if automatic:
+        from utils.video_preflight import ManualPreview
+        # No mixed or duplicate indices: the automatic path never initiates
+        # expensive frame comparisons or resolves ambiguous groups.
+        if unrecognized or not groups or any(
+            len(parts) < 2 or any(p.part_kind != "cd" for p in parts)
+            or _has_index_conflict(parts) or _has_part_gap(parts)
+            for parts in groups.values()
+        ):
+            raise ManualPreview("无法确认连续分集，请手动扫描核对。")
     total = sum(len(v) for v in groups.values())
     done = 0
     plans = []
@@ -928,8 +941,13 @@ def build_merge_plan(
         for pf in files:
             if should_stop and should_stop():
                 break
-            pf.probe = probe_part(ffprobe, pf.path)
-            pf.title = read_nfo_title(pf.path) or ""
+            if automatic:
+                pf.probe = probe_part(ffprobe, pf.path, timeout=3, local_only=True)
+                if not pf.probe.ok or not pf.probe.video_codec or pf.probe.duration <= 0:
+                    raise ValueError(f"{pf.name} 预检失败：{pf.probe.error or '无有效视频流或时长'}")
+            else:
+                pf.probe = probe_part(ffprobe, pf.path)
+                pf.title = read_nfo_title(pf.path) or ""
             done += 1
             if progress and total:
                 try:
@@ -994,12 +1012,13 @@ def is_auxiliary_media(path: str) -> bool:
     return is_junk_attachment_path(path, split_path_name(str(path)))
 
 
-def scan_files(root_paths, extensions=VIDEO_EXTENSIONS, exclude_keywords=None) -> list:
+def scan_files(root_paths, extensions=VIDEO_EXTENSIONS, exclude_keywords=None, *, should_stop=None) -> list:
     """Compatibility adapter for the shared cancellable discovery service."""
     from utils.file_scan import iter_media_files
 
     return list(
-        iter_media_files(root_paths, video_exts=extensions, exclude_keywords=exclude_keywords)
+        iter_media_files(root_paths, video_exts=extensions, exclude_keywords=exclude_keywords,
+                         should_stop=should_stop)
     )
 
 

@@ -133,6 +133,7 @@ def transcode_container(source, target_suffix, *, log=print):
     import subprocess
     import tempfile
 
+    from utils.proc import creation_flags
     from utils.tools import resolve_tool
 
     ffmpeg = resolve_tool("ffmpeg")
@@ -150,6 +151,7 @@ def transcode_container(source, target_suffix, *, log=print):
     log(f"转换封装：{Path(source).suffix or '原格式'} → {suffix}")
     try:
         done = subprocess.run(command, capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, creationflags=creation_flags(),
                               encoding="utf-8", errors="replace", timeout=1800)
     except (OSError, subprocess.SubprocessError) as exc:
         Path(out).unlink(missing_ok=True)

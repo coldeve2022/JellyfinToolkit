@@ -58,19 +58,19 @@ if "%PYBIN%"=="" (
 
 echo.
 echo   Interpreter: %PYBIN% %PYARGS%
-"%PYBIN%" %PYARGS% -c "import sys, PySide6; print('  Python', sys.version.split()[0], '/ PySide6', PySide6.__version__)"
+"%PYBIN%" %PYARGS% -c "import sys, PySide6, numpy; from PySide6 import QtWidgets; print('  Python', sys.version.split()[0], '/ PySide6', PySide6.__version__, '/ NumPy', numpy.__version__)"
 if errorlevel 1 (
   echo.
-  echo   [ERROR] This Python has no usable PySide6.
+  echo   [ERROR] This Python cannot load PySide6 / QtWidgets / NumPy.
   echo           Fix: "%PYBIN%" %PYARGS% -m pip install -r requirements.txt
-  echo           Or delete the .venv folder and run start.bat again.
   echo.
+  if /i "%~1"=="--check" exit /b 1
   pause
   exit /b 1
 )
 
 if /i "%~1"=="--check" (
-  echo   [check] OK - dependencies are fine.
+  echo   [check] Python imports passed. Media tools were not tested.
   exit /b 0
 )
 

@@ -127,7 +127,8 @@ def _cli_in(directory: Path) -> Optional[Path]:
 
 
 def search_lada_cli(
-    configured: str = "", extra_dirs: Optional[list] = None, time_budget: float = 12.0, log=None
+    configured: str = "", extra_dirs: Optional[list] = None, time_budget: float = 12.0, log=None,
+    *, should_stop=None,
 ) -> dict:
     """定位 ``lada-cli.exe``，**连搜索过程一起返回**。
 
@@ -136,37 +137,22 @@ def search_lada_cli(
     """
     from utils import tool_search
 
-    if configured:
-        hit = tool_search.exe_in_dir(Path(configured.strip().strip('"')), (EXE_NAME,))
-        if hit:
-            return {
-                "path": hit,
-                "source": "设置里指定的位置",
-                "scanned": 0,
-                "elapsed": 0.0,
-                "stopped_early": False,
-            }
-    for d in candidate_dirs("", extra=extra_dirs):
-        hit = tool_search.exe_in_dir(d, (EXE_NAME,))
-        if hit:
-            return {
-                "path": hit,
-                "source": f"已知常见位置：{d}",
-                "scanned": 0,
-                "elapsed": 0.0,
-                "stopped_early": False,
-            }
+    def known_dirs():
+        # Discover drives only if the configured path failed.
+        yield from candidate_dirs("", extra=extra_dirs)
+
     return tool_search.find_executable(
-        (EXE_NAME,), SEARCH_KEYWORDS, extra_dirs=extra_dirs, time_budget=time_budget, log=log
+        (EXE_NAME,), SEARCH_KEYWORDS, configured=configured, extra_dirs=known_dirs(),
+        time_budget=time_budget, log=log, should_stop=should_stop,
     )
 
 
-def find_lada_cli(configured: str = "", extra_dirs: Optional[list] = None) -> Optional[Path]:
+def find_lada_cli(configured: str = "", extra_dirs: Optional[list] = None, *, should_stop=None) -> Optional[Path]:
     """定位 ``lada-cli.exe``；找不到返回 ``None``。
 
     接受三种填法：exe 本身、它所在目录、Lada 解压后的顶层目录。
     """
-    return search_lada_cli(configured, extra_dirs)["path"]
+    return search_lada_cli(configured, extra_dirs, should_stop=should_stop)["path"]
 
 
 # ── 能力探测 ────────────────────────────────────────────────
@@ -222,8 +208,11 @@ def _no_window_flags() -> int:
     return flags
 
 
-def _run(cli: Path, args: list, timeout: int) -> tuple:
+def _run(cli: Path, args: list, timeout: int, *, should_stop=None) -> tuple:
     """跑一次 lada-cli，返回 (退出码, 合并后的输出文本)。"""
+    if should_stop is not None:
+        from utils.engine_output import probe_output
+        return probe_output([str(cli), *args], timeout, should_stop)
     try:
         proc = subprocess.run(
             [str(cli), *args],
@@ -244,7 +233,22 @@ def parse_options(help_text: str):
     return parse_cli_options(help_text)
 
 
-def probe(cli: Path, timeout: int = 120) -> dict:
+def probe_for_run(cli, *, need_device, should_stop):
+    """Use only verified command output. Do not start all five diagnostic processes."""
+    rc, help_text = _run(cli, ["--help"], 30, should_stop=should_stop)
+    options = parse_options(help_text) if rc == 0 else set()
+    if "--input" not in options:
+        return {"ok": False, "error": "未能确认 Lada 参数，保留当前设置。"}
+    info = {"ok": True, "options": options, "devices": []}
+    if (need_device and "--device" in options and "--list-devices" in options
+            and not should_stop()):
+        code, devices = _run(cli, ["--list-devices"], 30, should_stop=should_stop)
+        if code == 0:
+            info["devices"] = parse_table(devices)
+    return info
+
+
+def probe(cli: Path, timeout: int = 120, *, should_stop=None) -> dict:
     """问 Lada "你会什么"：预设、检测模型、修复模型、设备、以及支持的命令行选项。
 
     每次调用都要起一次 ``lada-cli.exe``（它会加载 ultralytics，约 1-3 秒），
@@ -267,9 +271,9 @@ def probe(cli: Path, timeout: int = 120) -> dict:
         info["error"] = f"找不到可执行文件：{cli}"
         return info
 
-    rc, text = _run(cli, ["--help"], timeout)
+    rc, text = _run(cli, ["--help"], timeout, should_stop=should_stop)
     info["raw"]["help"] = text
-    info["options"] = parse_options(text)
+    info["options"] = parse_options(text) if rc == 0 else set()
 
     for key, args in (
         ("presets", ["--list-encoding-presets"]),
@@ -277,9 +281,12 @@ def probe(cli: Path, timeout: int = 120) -> dict:
         ("restoration_models", ["--list-mosaic-restoration-models"]),
         ("devices", ["--list-devices"]),
     ):
-        _rc, out = _run(cli, args, timeout)
+        if should_stop and should_stop():
+            info.update(cancelled=True, error="已取消")
+            return info
+        _rc, out = _run(cli, args, timeout, should_stop=should_stop)
         info["raw"][key] = out
-        info[key] = parse_table(out)
+        info[key] = parse_table(out) if _rc == 0 else []
 
     if info["options"]:
         info["ok"] = True
@@ -392,6 +399,8 @@ def validate_output_timing(
     tolerance_ratio: float = 0.05,
     min_tolerance: float = 2.0,
     timeout: int = 60,
+    *,
+    should_stop=None,
 ) -> tuple:
     """校验产出视频的时长是否与输入相符，返回 ``(是否可信, 说明)``。
 
@@ -399,62 +408,54 @@ def validate_output_timing(
     明显不对的文件）。只看退出码会把这种"静默失败"当成成功，用户后面才发现
     文件是坏的 —— 那时代码已经跑了几十分钟。用 ffprobe 对一下时长是最便宜的兜底。
 
-    读不出元数据时倾向"放行"（返回 True），因为校验本身失败不等于产物有问题。
+    仅比较主视频流。容器总时长可能来自音轨，封面图也不能充当视频。
     """
     import json
-    import subprocess
+    import math
 
-    def _video_duration(path):
-        try:
-            proc = subprocess.run(
-                [
-                    ffprobe,
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "stream=codec_type,duration:format=duration",
-                    "-of",
-                    "json",
-                    str(path),
-                ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                creationflags=(0x08000000 if os.name == "nt" else 0),
-            )
-        except (OSError, subprocess.SubprocessError) as e:
-            return None, f"{type(e).__name__}: {e}"
-        if proc.returncode != 0:
+    def _video_duration(path, *, verify_frames=False):
+        from utils.engine_output import probe_output
+
+        code, text = probe_output(
+            [ffprobe, "-v", "error", "-select_streams", "V:0",
+             *(["-read_intervals", "%+#32", "-show_frames"] if verify_frames else []),
+             "-show_entries", "stream=codec_type,width,height,duration:format=duration"
+             + (":frame=media_type,width,height" if verify_frames else ""),
+             "-of", "json", str(path)],
+            timeout, should_stop or (lambda: False),
+        )
+        if code != 0:
             return None, "ffprobe 读取失败"
         try:
-            meta = json.loads(proc.stdout or "{}")
+            meta = json.loads(text or "{}")
         except ValueError:
-            return None, "ffprobe 输出无法解析"
-        for stream in meta.get("streams", []):
-            if stream.get("codec_type") == "video":
-                d = stream.get("duration")
-                if d not in (None, "N/A"):
-                    try:
-                        return float(d), ""
-                    except (TypeError, ValueError):
-                        continue
-        fmt = meta.get("format", {}).get("duration")
-        if fmt not in (None, "N/A"):
-            try:
-                return float(fmt), ""
-            except (TypeError, ValueError):
-                pass
+            return None, "ffprobe 输出无法解析或解码报错"
+        video = next((s for s in meta.get("streams", []) if s.get("codec_type") == "video"), None)
+        if not video or not video.get("width") or not video.get("height"):
+            return None, "缺少有效视频流"
+        if verify_frames and not any(
+            f.get("media_type") == "video" and f.get("width") and f.get("height")
+            for f in meta.get("frames", [])
+        ):
+            return None, "起始画面无法正常解码"
+        value = video.get("duration")
+        if value in (None, "N/A"):
+            value = meta.get("format", {}).get("duration")
+        try:
+            duration = float(value)
+            if math.isfinite(duration) and duration > 0:
+                return duration, ""
+        except (TypeError, ValueError):
+            pass
         return None, "没有可用的时长信息"
 
-    out_dur, err = _video_duration(output_path)
+    out_dur, err = _video_duration(output_path, verify_frames=True)
     if out_dur is None or out_dur <= 0:
         return False, f"输出文件没有有效时长（{err or '未知原因'}）"
     in_dur, _err = _video_duration(input_path)
     if in_dur is None or in_dur <= 0:
-        return True, "输入时长读不到，跳过对比"
-    tolerance = max(min_tolerance, in_dur * tolerance_ratio)
+        return False, f"无法确认输入视频时长（{_err}）"
+    tolerance = max(min(min_tolerance, in_dur * 0.2), in_dur * tolerance_ratio)
     if abs(out_dur - in_dur) > tolerance:
         return False, f"输出时长异常：{out_dur:.1f}s（输入 {in_dur:.1f}s，容差 {tolerance:.1f}s）"
     return True, ""

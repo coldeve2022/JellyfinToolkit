@@ -80,10 +80,15 @@ def map_media_path(path: str, mappings=None) -> str:
     return path
 
 
-def capabilities(cfg, items=None) -> dict:
+def capabilities(cfg, items=None, *, should_stop=None) -> dict:
     """Report reachable local media separately from metadata-only remote library access."""
     rows = list(items or [])
-    local = sum(bool(it.path and os.path.isfile(it.path)) for it in rows)
+    local = 0
+    for it in rows:
+        if should_stop and should_stop():
+            raise CollectionCancelled("已停止检查本地文件可访问性")
+        if it.path and os.path.isfile(it.path):
+            local += 1
     return {"source": normalize_source(_get(cfg, "library_source", "auto")),
             "items": len(rows), "local_items": local, "remote_items": len(rows) - local,
             "can_modify_local": bool(local), "has_path_mappings": bool(_get(cfg, "library_path_mappings", [])),
@@ -187,7 +192,7 @@ def resolve(value, log: Optional[Callable[[str], None]] = None) -> tuple[str, di
         return SOURCE_API, {"server": server, "key": api_key, "kind": kind}
 
     raise SourceUnavailable(
-        "还没有配置媒体库数据源，无法读取库内容。二选一即可：\n"
+        "还没有配置媒体库数据源，请在设置中指定库文件或连接服务器。\n"
         "· 方式 A（本地数据库）：在「设置 → 媒体库数据源」填写 jellyfin.db / library.db 的路径，"
         "或直接点「自动检测」；\n"
         "· 方式 B（服务器 API）：在「设置 → 服务器同步」填写服务器地址与 API Key。\n"

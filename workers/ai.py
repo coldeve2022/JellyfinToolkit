@@ -65,6 +65,8 @@ class AIRecheckWorker(_AIWorker):
                         self.verdict.emit(row)
                     self.result.emit(f"{row['item_id'] or '?'}: {row['verdict']} - {row['reason']}")
                     completed += 1
+                if len(verdicts) != len(batch):
+                    raise ValueError(f"AI 仅返回 {completed}/{total} 条有效判断，其余项目仍须复核。")
             self.finished.emit({"total": total, "ok": completed, "error": None, "status": "succeeded"})
         except Exception as exc:
             self.log.emit(f"AI复核未完成: {exc}")
@@ -90,6 +92,8 @@ class AIReportWorker(_AIWorker):
             if self._stopped:
                 self._cancelled()
                 return
+            if not text.strip():
+                raise ValueError("AI 返回了空白报告，请检查模型输出后重试。")
             self.result.emit(text)
             self.finished.emit({"error": None, "status": "succeeded"})
         except Exception as exc:
@@ -132,6 +136,8 @@ class AIDedupWorker(_AIWorker):
                 self.verdict.emit(result)
                 self.result.emit(f"组<{group['num']}>: 保留{result['keep_ids']}，建议删{result['delete_ids']} - {result['reason']}")
                 count += 1
+            if not count:
+                raise ValueError("没有可判定的重复分组。")
             self.finished.emit({"groups": len(self.groups), "verdicts": count, "error": None, "status": "succeeded"})
         except Exception as exc:
             self.log.emit(f"AI去重未完成: {exc}")
@@ -158,6 +164,10 @@ class AITasteWorker(_AIWorker):
             if self._stopped:
                 self._cancelled(liked=0, disliked=0)
                 return
+            if not liked and not disliked:
+                raise ValueError("模型未提供有效偏好，旧画像已保留。")
+            if liked & disliked:
+                raise ValueError("模型对同一特征给出相反偏好，旧画像已保留。")
             AIProfileStore(self.store_path, context=self.context, fingerprint=self.fingerprint).save(liked, disliked, notes)
             self.result.emit(f"AI偏好建议已保存：喜欢 {len(liked)}，不喜欢 {len(disliked)}；{notes}")
             self.finished.emit({"liked": len(liked), "disliked": len(disliked), "error": None, "status": "succeeded"})

@@ -44,6 +44,29 @@ def normalized_path(path):
     return posixpath.normpath(text)
 
 
+def protected_media_paths(items, labels, legacy=None):
+    """A file is protected if any of its library aliases carries positive evidence.
+
+    Use the full in-scope snapshot, before rows are filtered for display or sent
+    to a different page. This needs no extra filesystem probes on the GUI thread.
+    """
+    from utils.scoring import POSITIVE_LABELS
+
+    legacy = legacy or {}
+    return {
+        normalized_path(item.path)
+        for item in items
+        if item.path and (
+            labels.get(item.id) in POSITIVE_LABELS
+            or legacy.get(item.id) in POSITIVE_LABELS
+            or getattr(item, "is_favorite", False)
+            or getattr(item, "is_played", False)
+            or getattr(item, "has_progress", False)
+            or (getattr(item, "play_count", 0) or 0) > 0
+        )
+    }
+
+
 def physical_key(item, cache=None):
     path = str(getattr(item, "path", "") or "")
     if not path:

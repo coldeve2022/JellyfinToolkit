@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Optional
 from copy import copy, deepcopy
+from threading import BoundedSemaphore
 
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication
@@ -54,6 +55,18 @@ class ReleaseLookupWorker(QThread):
         self._force = force
         self._stopped = False
         self.stats = dict(ok=0, fail=0, cancelled=False)
+        self.delivery_gate = None
+
+    def limit_delivery(self, capacity=128):
+        """Bound Qt's queued signal backlog when a page consumes cached reports."""
+        self.delivery_gate = BoundedSemaphore(capacity)
+
+    def _deliver(self, report):
+        if self.delivery_gate is not None:
+            while not self.delivery_gate.acquire(timeout=.05):
+                if self._stopped:
+                    return
+        self.report_ready.emit(report)
 
     def stop(self) -> None:
         self._stopped = True
@@ -63,13 +76,16 @@ class ReleaseLookupWorker(QThread):
 
     def run(self) -> None:  # noqa: D102 - QThread 约定
         from censor.releases.service import ReleaseOptions
+        from utils.task_progress import BatchProgress
 
         total = len(self._numbers)
+        batch = BatchProgress(total, "检索作品", self.task_status.emit)
         done = 0
         options = ReleaseOptions(ttl_days=self._ttl_days, force=self._force)
         for number in self._numbers:
             if self._stopped:
                 break
+            batch.start(number)
             try:
                 report = self._service.lookup(
                     number, options=options,
@@ -77,22 +93,26 @@ class ReleaseLookupWorker(QThread):
                 )
             except Exception as exc:  # noqa: BLE001 - 单个番号失败不该中断整批
                 self.logged.emit(f"检索 {number} 失败：{exc}")
+                if self._stopped:
+                    break
                 done += 1
                 self.stats["fail"] += 1
+                batch.finish(False)
                 self.progressed.emit(done, total)
                 continue
-            done += 1
             from censor.models import ProcessingStatus
             if report.status is ProcessingStatus.CANCELLED:
                 self.stats["cancelled"] = True
+                self._deliver(report)
+                break
             elif report.status is not ProcessingStatus.COMPLETED:
                 self.stats["fail"] += 1
             else:
                 self.stats["ok"] += 1
-            self.report_ready.emit(report)
+            done += 1
+            batch.finish(report.status is ProcessingStatus.COMPLETED, cached=report.cache_hit)
+            self._deliver(report)
             self.progressed.emit(done, total)
-            self.task_status.emit(dict(progress=int(done * 100 / max(1, total)), phase="检索作品",
-                detail=f"{done}/{total} · 完成 {self.stats['ok']} · 未完成 {self.stats['fail']} · {number}"))
         self.stats["cancelled"] = self.stats["cancelled"] or self._stopped
         self.all_done.emit(done)
 
@@ -257,108 +277,91 @@ class ReleasePanel(QWidget):
 
 
 class ConnectionCheck(QThread):
-    """设置页的「测试连接」—— 一次把四件事都试一遍，逐条告诉你卡在哪。
-
-    为什么不只在失败时弹个错：这个功能涉及**三层**（本地代理 → 目标站点 →
-    Cloudflare 旁路），任何一层断了表现都是"查不到"，只给一句失败等于没说。
-    所以这里固定输出四行，每行都带"下一步该干什么"。
-    """
+    """Test only the selected sources. Keep a failure visible to TaskManager."""
 
     line = Signal(str)
-    passed = Signal(int, int)      # 通过条数, 总条数
+    log = Signal(str)
+    passed = Signal(int, int)
 
     def __init__(self, cfg, parent=None):
         super().__init__(parent)
+        selected = getattr(cfg, "release_sources", ()) or ()
         self._cfg = {
             "release_proxy": getattr(cfg, "release_proxy", "") or "",
             "release_cf_bypass_url": getattr(cfg, "release_cf_bypass_url", "") or "",
-            "release_sources": ["javdb", "supjav"],
-            "release_supjav_engines": list(
-                getattr(cfg, "release_supjav_engines", ["bing", "duckduckgo"]) or []),
-            "release_supjav_mode": getattr(cfg, 'release_supjav_mode', 'auto'),
-            # 测试要快：不重试、短超时、少请求
-            "release_timeout": 15.0,
+            "release_sources": list(dict.fromkeys(selected)),
+            "release_supjav_engines": list(getattr(cfg, "release_supjav_engines", ()) or ()),
+            "release_supjav_mode": getattr(cfg, "release_supjav_mode", "auto"),
+            "release_timeout": min(float(getattr(cfg, "release_timeout", 15.0)), 15.0),
             "release_retries": 0,
             "release_min_interval": 0.0,
-            "release_max_requests": 8,
+            "release_max_requests": min(int(getattr(cfg, "release_max_requests", 8)), 8),
             "release_detail_limit": 1,
         }
         self._stopped = False
+        self.stats = dict(ok=0, failed=0, total=len(self._cfg["release_sources"]),
+                          completed=0, cancelled=False, error="")
 
     def stop(self) -> None:
         self._stopped = True
+        self.requestInterruption()
 
-    def run(self) -> None:  # noqa: D102 - QThread 约定
-        from censor.releases.javdb import JavDbSource
+    def _message(self, message):
+        self.line.emit(message)
+        self.log.emit(message)
+
+    def run(self) -> None:
+        from censor.releases import sources
         from censor.releases.models import ReleaseQuery
-        from censor.releases.supjav import SupjavSource
-        from censor.releases.transport import (
-            TransportBlocked, TransportError, build_transport, offline, probe_bypass,
-        )
+        from censor.releases.transport import build_transport, offline, query_scope
 
-        checks: list[bool] = []
-
-        def emit(ok: bool, text: str, hint: str = "") -> None:
-            checks.append(ok)
-            self.line.emit(f"{'✓' if ok else '✗'} {text}")
-            if hint:
-                self.line.emit(f"    → {hint}")
-
-        if offline():
-            emit(False, "离线模式已开启（JELLYFIN_TOOLKIT_OFFLINE=1）",
-                 "去掉这个环境变量后重启，测试才有意义")
-            self.passed.emit(0, 1)
-            return
-
-        endpoint = self._cfg["release_cf_bypass_url"].strip()
-        bypass_ok = False
-        if endpoint:
-            bypass_ok, why = probe_bypass(endpoint)
-            emit(bypass_ok, f"Cloudflare 旁路服务：{why}",
-                 "" if bypass_ok else "启动 FlareSolverr（默认端口 8191）后重试")
-
-        transport = build_transport(self._cfg)
-
-        # 1) 到站点的线路
+        stats = self.stats
+        transport = None
         try:
-            transport.get("https://javdb.com/")
-            emit(True, f"网络线路：{transport.description}")
-            reachable = True
-        except TransportBlocked as exc:
-            reachable = False
-            emit(False, f"网络线路：被拦截（{exc}）", "检查代理是否开启了规则分流")
-        except TransportError as exc:
-            reachable = False
-            emit(False, f"网络线路：{exc}",
-                 "在「检索代理」里填一个能访问该站点的地址（如 http://127.0.0.1:7897）")
-
-        # 2) JavDB 实际检索
-        if reachable:
-            try:
-                found = JavDbSource(transport, self._cfg).search(
-                    ReleaseQuery(number="PIYO-170"), limit=1)
-                emit(bool(found), f"JavDB 检索：命中 {len(found)} 条（PIYO-170）",
-                     "" if found else "页面结构可能变了，或该番号在站点上不存在")
-            except Exception as exc:  # noqa: BLE001 - 测试就该把原因显示出来
-                emit(False, f"JavDB 检索失败：{exc}", "站点改版或网络不稳定")
-
-        # Supjav has an independent route/session and must be tested even if JavDB fails.
-        if not self._stopped:
-            source = SupjavSource(transport, self._cfg)
-            try:
-                found = source.search(ReleaseQuery(number="NCRA-026"), limit=2)
-            except Exception as exc:  # noqa: BLE001 - 测试就把原因显示出来
-                emit(False, f"Supjav 检索失败：{exc}",
-                     "在检索设置连接 Supjav 浏览器会话并手动完成验证；也可配置 FlareSolverr")
-            else:
-                detail = "；".join(f"{k}: {v}" for k, v in source.status_detail.items())
-                if found:
-                    verified = sum('站内' in c.uncensored_reason for c in found)
-                    emit(True, f"Supjav：命中 {len(found)} 条，其中站内核验 {verified} 条", detail)
+            if self._stopped:
+                return
+            if not stats["total"]:
+                raise ValueError("请先选择至少一个检索来源。")
+            if offline():
+                raise ValueError("当前为离线模式，未发送连接测试请求。")
+            for name in self._cfg["release_sources"]:
+                if self._stopped:
+                    break
+                try:
+                    spec = sources.get(name)
+                    if transport is None:
+                        transport = build_transport(self._cfg)
+                    if self._stopped:
+                        break
+                    source = spec.create(transport, self._cfg)
+                    number = "NCRA-026" if name == "supjav" else "PIYO-170"
+                    with query_scope(self._cfg["release_max_requests"], self._cancelled):
+                        found = source.search(
+                            ReleaseQuery(number=number), limit=1, should_stop=self._cancelled
+                        )
+                    if self._stopped:
+                        break
+                    if not found:
+                        raise ValueError("示例查询未命中，暂时无法确认检索可用。")
+                except Exception as exc:
+                    if self._stopped:
+                        break
+                    stats["failed"] += 1
+                    detail = f"{name} 检索失败：{exc}"
+                    stats["error"] = stats["error"] or detail
+                    self._message("✗ " + detail)
                 else:
-                    emit(False, "Supjav：没有命中",
-                         (detail + "；" if detail else "")
-                         + "索引里没有这个番号，不代表站上没有，只代表没被索引到")
+                    stats["ok"] += 1
+                    self._message(f"✓ {spec.title} 检索通过，示例查询命中 {len(found)} 条。")
+                stats["completed"] += 1
+        except Exception as exc:
+            stats["error"] = str(exc) or type(exc).__name__
+            self._message("✗ " + stats["error"])
+        finally:
+            if self._stopped:
+                stats["cancelled"] = True
+                self._message(f"已取消，已检查 {stats['completed']}/{stats['total']} 个来源。")
+            self.passed.emit(stats["ok"], stats["total"])
 
-        ok_count = sum(1 for value in checks if value)
-        self.passed.emit(ok_count, len(checks))
+    def _cancelled(self):
+        return self._stopped

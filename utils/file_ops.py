@@ -224,6 +224,9 @@ class OperationJournal:
                 return dict(ok=False, error=str(exc), operation_id=operation_id)
         target = Path(entry["target"])
         old_digest, new_digest = entry.get("target_hash"), entry.get("source_hash")
+        source = Path(entry["source"])
+        if entry.get("move_source") and source.exists() and not source.is_file():
+            return dict(ok=False, error="原路径被占用，无法恢复文件", operation_id=operation_id)
         if (
             entry.get("move_source")
             and Path(entry["source"]).is_file()
@@ -248,22 +251,37 @@ class OperationJournal:
             )
         backup = Path(entry["backup_path"]) if entry.get("backup_path") else None
         try:
-            self.update(operation_id, "partial", restoring=True)
-            # Retain the new output before restoring the old target (and consumed source).
-            recovered = (
-                self.path.parent / "media-backups" / operation_id / ("output" + target.suffix)
-            )
-            if target.is_file():
-                recovered.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, recovered)
-                if file_hash(recovered) != new_digest:
-                    raise OSError("新产物保留副本校验失败")
-            source = Path(entry["source"])
-            if entry.get("move_source") and not source.exists() and recovered.exists():
-                _restore_new_file(recovered, source, new_digest, should_stop)
+            # Check both halves of a move before restoring either path. A
+            # missing original AND missing new output is not a successful undo.
             if entry.get("target_existed"):
                 if not backup or not backup.is_file() or file_hash(backup) != old_digest:
                     raise OSError("原目标备份缺失或校验不符，已保留现状")
+            # Keep recovered output in a distinct directory. The old target
+            # itself can legitimately be named output.mp4 (or output.nfo).
+            root = self.path.parent / "media-backups" / operation_id
+            recovered = root / "recovered" / ("output" + target.suffix)
+            if backup and backup.name.casefold() == "recovered":
+                recovered = root / "recovered-output" / recovered.name
+            if entry.get("move_source") and not source.exists() and not target.is_file():
+                # A legacy interrupted restore might have staged a good copy.
+                legacy = root / recovered.name
+                if not recovered.is_file() and legacy.is_file() and legacy != backup:
+                    recovered = legacy
+                if not recovered.is_file() or file_hash(recovered) != new_digest:
+                    raise OSError("找不到原文件或可验证的新产物副本，无法恢复")
+            self.update(operation_id, "partial", restoring=True)
+            # Retain the new output before restoring the old target (and consumed source).
+            if target.is_file():
+                recovered.parent.mkdir(parents=True, exist_ok=True)
+                if not recovered.exists():
+                    _restore_new_file(target, recovered, new_digest, should_stop)
+                elif file_hash(recovered) != new_digest:
+                    raise OSError("新产物保留副本校验失败")
+            if should_stop and should_stop():
+                raise OSError("已停止，已保留备份")
+            if entry.get("move_source") and not source.exists():
+                _restore_new_file(recovered, source, new_digest, should_stop)
+            if entry.get("target_existed"):
                 fd, stage = tempfile.mkstemp(
                     prefix=".toolkit-stage-", dir=target.parent, suffix=target.suffix
                 )
@@ -317,12 +335,14 @@ def safe_replace(
             if should_stop and should_stop():
                 result.update(state="cancelled", error="已停止")
                 return result
-            if target.exists() and (not allow_overwrite or not target.is_file()):
+            # One snapshot. A newcomer after this check must follow the
+            # no-clobber installation path, never become an approved overwrite.
+            existed = target.exists()
+            if existed and (not allow_overwrite or not target.is_file()):
                 raise FileExistsError(f"目标已经存在: {target}")
             journal = journal or OperationJournal()
             operation_id = uuid.uuid4().hex
             backup = journal.path.parent / "media-backups" / operation_id / target.name
-            existed = target.exists()
             source_digest = file_hash(source)
             target_digest = file_hash(target) if existed else None
             if expected_source_hash is not None and source_digest != expected_source_hash:

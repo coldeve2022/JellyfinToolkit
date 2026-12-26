@@ -22,12 +22,10 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
-    QHBoxLayout,
     QLabel,
     QPushButton,
     QProgressBar,
     QMessageBox,
-    QGroupBox,
     QTreeWidget,
     QTreeWidgetItem,
     QHeaderView,
@@ -36,11 +34,15 @@ from PySide6.QtWidgets import (
 
 from config import DATA_DIR, ToolkitConfig
 from ui import theme
-from ui.widgets import LogPanel
+from ui.widgets import LogPanel, ScrollableListDialog
+from ui.workflow import ActionBar, PageHeader
+from ui.disclosure import Disclosure
 from utils import scoring
 from utils.labels import LabelStore
+from utils.media_filter import normalized_path, protected_media_paths
 from utils.trash import DeleteJournal
-from ui.services import analysis_worker, accept_snapshot
+from ui.services import analysis_worker, finish_analysis, continue_analysis, library_payload, after_stopped
+from shiboken6 import isValid
 from workers.scorer import AnalyzeWorker
 from workers.trash import TrashWorker
 
@@ -90,60 +92,45 @@ class DedupPage(QWidget):
         self._item2id: dict[str, str] = {}  # path -> item id（查勾选）
         self._in_check_sync: bool = False  # 防止勾选联动递归触发
         self._ai_predictions = {}
+        self._protected_paths = set()
         self._setup_ui()
         events.labels_changed.connect(self._refresh_labels)
 
     def _refresh_labels(self):
         self._ai_predictions = {}
+        self.adopt_ai.setEnabled(False)
         self.store = LabelStore(DATA_DIR / "smart.db", context=state_context(self.cfg))
         self.labels = self.store.all()
 
     def _setup_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 20, 20, 20)
-        root.setSpacing(14)
+        root.setSpacing(10)
 
-        title = QLabel("重复版本处理")
-        title.setProperty("cssClass", "page-title")
-        root.addWidget(title)
-
-        hint = QLabel(
-            "同一番号多版本自动分组：无码/破解版 > 有码版，高分辨率 > 低，完整 > 分卷，新 > 旧。\n"
-            "每一行都可手动勾选「删除」/取消，勾选的版本移入可恢复隔离区（可恢复）。"
-            "CD 分卷组是同一作品分集，已保护，不会自动勾选。"
-        )
-        hint.setProperty("cssClass", "subtitle")
-        root.addWidget(hint)
-
-        act = QHBoxLayout()
-        self.btn_load = QPushButton("🔍 加载重复分组")
+        root.addWidget(PageHeader("重复处理", "勾选要归档的版本，每组至少保留一份。CD 分卷不会自动勾选。"))
+        self.btn_load = QPushButton("加载重复分组")
         self.btn_load.setProperty("cssClass", "accent")
         self.btn_load.clicked.connect(self._load)
-        act.addWidget(self.btn_load)
-        self.btn_reset = QPushButton("♻️ 恢复默认勾选")
+        self.btn_reset = QPushButton("恢复默认勾选")
+        self.btn_reset.setEnabled(False)
         self.btn_reset.setToolTip("重新按「建议删差」规则勾选每个版本，取消你手动改动。")
         self.btn_reset.clicked.connect(self._reset_checks)
-        act.addWidget(self.btn_reset)
-        self.btn_all = QPushButton("🗑️ 删除勾选版本 (移入可恢复隔离区)")
+        self.btn_all = QPushButton("审阅并归档…")
+        self.btn_all.setEnabled(False)
         self.btn_all.clicked.connect(self._trash_checked)
-        act.addWidget(self.btn_all)
-        self.btn_ai_dedup = QPushButton("🤖 AI 判定重复组")
+        self.btn_ai_dedup = QPushButton("AI 判定重复组")
+        self.btn_ai_dedup.setEnabled(False)
         self.btn_ai_dedup.setToolTip(
             "AI给出逐组建议。你明确采纳后才改变勾选，删除仍须审阅路径计划。"
         )
         self.btn_ai_dedup.clicked.connect(self._ai_dedup)
-        act.addWidget(self.btn_ai_dedup)
-        adopt_ai = QPushButton("审阅并采纳 AI 勾选建议…")
+        adopt_ai = self.adopt_ai = QPushButton("采纳 AI 建议…")
+        adopt_ai.setEnabled(False)
         adopt_ai.clicked.connect(self._apply_ai_predictions)
-        act.addWidget(adopt_ai)
-        act.addStretch()
         self.progress = QProgressBar()
-        self.progress.setFixedWidth(240)
         self.progress.setValue(0)
-        act.addWidget(self.progress)
-        root.addLayout(act)
 
-        self.summary = QLabel("尚未加载")
+        self.summary = QLabel("加载重复分组后，可逐项核对文件、标签和大小。")
         self.summary.setWordWrap(True)
         root.addWidget(self.summary)
 
@@ -154,17 +141,26 @@ class DedupPage(QWidget):
         self.tree.header().setSectionResizeMode(2, QHeaderView.ResizeToContents)
         self.tree.header().setSectionResizeMode(3, QHeaderView.Stretch)
         self.tree.header().setDefaultSectionSize(360)
-        self.tree.setColumnWidth(1, 420)
+        self.tree.setColumnWidth(1, 250)
         self.tree.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tree.itemChanged.connect(self._on_item_check_changed)  # 组头全选 ↔ 子项联动
         root.addWidget(self.tree, 1)
 
-        g = QGroupBox("日志")
-        gl = QVBoxLayout(g)
         self.log = LogPanel()
-        self.log.setMaximumHeight(130)
-        gl.addWidget(self.log)
-        root.addWidget(g)
+        self.logs = Disclosure("分析与归档日志", self.log)
+        self.logs.hide()
+        self.log.textChanged.connect(lambda: self.logs.setVisible(not self.log.document().isEmpty()))
+        root.addWidget(self.logs)
+        self.selection_note = QLabel()
+        self._action_footer = ActionBar(
+            self.btn_load, secondary=(self.btn_all,), status=self.selection_note,
+            progress=self.progress, more=(self.btn_reset, None, self.btn_ai_dedup, self.adopt_ai)
+        )
+        root.addWidget(self._action_footer)
+        self.selection_note.hide()
+
+    def continue_from_library(self, payload):
+        return continue_analysis(self, payload, self._on_loaded)
 
     def _load(self) -> None:
         self._refresh_labels()
@@ -185,30 +181,35 @@ class DedupPage(QWidget):
         self.analyzer.log.connect(self.log.log)
         self.analyzer.progress.connect(self.progress.setValue)
         self.analyzer.finished.connect(self._on_loaded)
-        start_task(self, self.analyzer)
+        if not start_task(self, self.analyzer):
+            self.btn_load.setEnabled(True)
 
     def _on_loaded(self, data: dict) -> None:
-        accept_snapshot(self, data)
         self.btn_load.setEnabled(True)
-        self.progress.setValue(100 if "items" in data else 0)
-        if "error" in data:
-            QMessageBox.warning(self, "错误", str(data["error"]))
+        if not finish_analysis(self, data, "items"):
             return
         self._ai_predictions = {}
+        self.adopt_ai.setEnabled(False)
         from utils.labels import legacy_protection_labels
 
-        self._legacy_protection = legacy_protection_labels(
-            DATA_DIR / "smart.db", data["items"], self.labels, cfg=self.cfg
-        )
+        self._legacy_protection = data.get("legacy_protection")
+        if self._legacy_protection is None:
+            self._legacy_protection = legacy_protection_labels(
+                DATA_DIR / "smart.db", data["items"], self.labels, cfg=self.cfg
+            )
+        self._protected_paths = protected_media_paths(data["items"], self.labels, self._legacy_protection)
         self.groups = scoring.dedup_groups(
             data["items"], labels={**self._legacy_protection, **self.labels}
         )
         self._render_tree()
+        # TaskManager restores its initial button states after finished slots
+        # run. The newly loaded tree, not the earlier selection, is authoritative.
+        after_stopped(self, self._selection_changed)
         n_group = len(self.groups)
         n_loser = sum(len(g["losers"]) for g in self.groups)
         self.summary.setText(
-            f"重复组 {n_group} 个 ｜ 建议删差版本 {n_loser} 条 ｜ "
-            f"已删除记录 {self.journal.count()} 条"
+            f"重复组 {n_group} 个　·　建议归档 {n_loser} 项　·　历史归档 {self.journal.count()} 项"
+            if n_group else "当前范围没有重复版本。"
         )
         self.log.log_success(
             f"发现重复组 {n_group} 个，差版本 {n_loser} 条（已排除 theme/fanart/预告等附属文件）"
@@ -226,10 +227,10 @@ class DedupPage(QWidget):
         if column != 0 or self._in_check_sync:
             return
         # 延迟到下一个事件循环，确保 item.checkState() 已更新为点击后的新值
-        QTimer.singleShot(0, lambda: self._apply_check_sync(item))
+        QTimer.singleShot(0, self.tree, lambda: self._apply_check_sync(item))
 
     def _apply_check_sync(self, item: QTreeWidgetItem) -> None:
-        if self._in_check_sync:
+        if self._in_check_sync or not isValid(item) or item.treeWidget() is not self.tree:
             return
         self._in_check_sync = True
         try:
@@ -242,23 +243,43 @@ class DedupPage(QWidget):
                     if child.checkState(0) != check:
                         child.setCheckState(0, check)
             else:
-                # 子项变化 → 反向更新组头状态（全勾/全不勾/三态半选）
-                # 仅当真重复组头可勾选时更新（全 CD 保护组组头无勾选框）
-                if not (grp.flags() & Qt.ItemIsUserCheckable):
-                    return
-                yes = 0
-                cnt = grp.childCount()
-                for i in range(cnt):
-                    if grp.child(i).checkState(0) == Qt.Checked:
-                        yes += 1
-                if yes == 0:
-                    grp.setCheckState(0, Qt.Unchecked)
-                elif yes == cnt:
-                    grp.setCheckState(0, Qt.Checked)
-                else:
-                    grp.setCheckState(0, Qt.PartiallyChecked)
+                self._sync_group_check(grp)
         finally:
             self._in_check_sync = False
+        self._selection_changed()
+
+    def _selection_changed(self):
+        if "selection_note" not in self.__dict__:
+            return
+        targets = self._collect_checked()
+        selected = {path for path, _ in targets}
+        full_groups = [
+            paths for group in self.groups
+            if (paths := {item.path for item in group["items"]}) and paths <= selected
+        ]
+        excluded = set().union(*full_groups)
+        protected = {path for path in selected if normalized_path(path) in self._protected_paths}
+        self.btn_all.setEnabled(bool(selected - excluded - protected))
+        self.btn_reset.setEnabled(bool(self.groups))
+        self.btn_ai_dedup.setEnabled(any(not group["all_cd"] for group in self.groups))
+        self.selection_note.setVisible(bool(self.groups))
+        size = sum(size or 0 for _, size in targets)
+        text = f"已勾选 {len(targets)} 项" + (f"（约 {_size_str(size)}）" if size else "")
+        if full_groups:
+            text += f"　·　已排除 {len(full_groups)} 个全选组，请取消勾选要保留的版本"
+        if protected:
+            text += f"　·　另有观看记录或保留标记的 {len(protected)} 项不归档"
+        self.selection_note.setText(text)
+
+    @staticmethod
+    def _sync_group_check(group):
+        if not group.flags() & Qt.ItemIsUserCheckable:
+            return
+        count = group.childCount()
+        checked = sum(group.child(i).checkState(0) == Qt.Checked for i in range(count))
+        group.setCheckState(
+            0, Qt.Unchecked if not checked else Qt.Checked if checked == count else Qt.PartiallyChecked
+        )
 
     def _reset_checks(self) -> None:
         """重新按"建议删差"规则勾选每个版本，取消手动改动。"""
@@ -279,9 +300,11 @@ class DedupPage(QWidget):
                         continue
                     loser = it.id in g["losers"] and not g["all_cd"]
                     child.setCheckState(0, Qt.Checked if loser else Qt.Unchecked)
+                self._sync_group_check(grp_item)
         finally:
             self._in_check_sync = False
         self.log.log_info("已恢复默认勾选（按建议删差规则）。")
+        self._selection_changed()
 
     def _qcolor(self, key: str):
         return QColor(theme.color(key))
@@ -314,7 +337,7 @@ class DedupPage(QWidget):
                     # 真重复组：组头"全选"勾选框（勾=整组删除，默认不勾）
                     grp_item.setFlags(grp_item.flags() | Qt.ItemIsUserCheckable)
                     grp_item.setCheckState(0, Qt.Unchecked)
-                    grp_item.setToolTip(0, "勾选=整组删除（通常不建议，改用子行分别勾）")
+                    grp_item.setToolTip(0, "切换整组勾选。整组全选时不会归档，请取消勾选要保留的版本。")
                     grp_item.setText(1, "真重复（建议删差）")
                 self.tree.addTopLevelItem(grp_item)
 
@@ -355,9 +378,11 @@ class DedupPage(QWidget):
                     child.setData(0, ROLE_SIZE, it.size)
                     child.setData(0, ROLE_IS_LOSER, is_loser)
                     grp_item.addChild(child)
+                self._sync_group_check(grp_item)
             self.tree.expandAll()
         finally:
             self._in_check_sync = False
+        self._selection_changed()
 
     # ── 勾选统计与删除 ──
     def _collect_checked(self) -> list[tuple[str, int]]:
@@ -377,67 +402,97 @@ class DedupPage(QWidget):
                         targets.append((p, child.data(0, ROLE_SIZE)))
         return targets
 
-    def _planned_targets(self):
+    def _planned_targets(self, retained_versions=None):
+        if getattr(self, "_library_generation", None) and not library_payload(self):
+            return []
         targets = self._collect_checked()
         selected = {path for path, _ in targets}
+        selected_keys = {os.path.normcase(os.path.abspath(path)) for path in selected}
+        fresh_labels = self.store.all()
         blocked = set()
         for group in self.groups:
             paths = {item.path for item in group["items"]}
-            if paths and paths <= selected:
+            if not paths.intersection(selected):
+                continue
+            # A retained version listed by the library may since have moved or
+            # disappeared. Never treat a missing file as the remaining copy.
+            retained = tuple(path for path in paths - selected if
+                path and os.path.normcase(os.path.abspath(path)) not in selected_keys
+            )
+            if not any(os.path.isfile(path) and not os.path.islink(path) for path in retained):
                 blocked.update(paths)
-            for item in group["items"]:
-                if (
-                    (
-                        self.labels.get(item.id)
-                        or getattr(self, "_legacy_protection", {}).get(item.id)
-                    )
-                    in scoring.POSITIVE_LABELS
-                    or getattr(item, "is_favorite", False)
-                    or getattr(item, "is_played", False)
-                ):
-                    blocked.add(item.path)
+            elif retained_versions is not None:
+                for path in paths.intersection(selected):
+                    retained_versions[path] = retained
+            protected = protected_media_paths(
+                group["items"], fresh_labels, getattr(self, "_legacy_protection", {})
+            )
+            for path in paths:
+                key = normalized_path(path)
+                if key in protected or key in self._protected_paths:
+                    blocked.add(path)
         return [(path, size) for path, size in targets if path not in blocked]
 
     def _trash_checked(self) -> None:
         if busy(self, mutating=True):
             return
+        if getattr(self, "_library_generation", None) and not library_payload(self):
+            self.summary.setText("库或反馈已更新，请重新加载重复分组再审阅。")
+            return
         targets = self._planned_targets()
         if not targets:
             QMessageBox.information(
-                self, "提示", "没有勾选任何要删除的版本。\n先勾选要删的「重复差版本」行。"
+                self, "没有可归档项",
+                "请勾选差版本，并确保同组还有可访问的保留文件。收藏、已播放或受保护的版本不会归档。"
             )
             return
         total = sum(s or 0 for _, s in targets)
-        warn = (
-            f"请审阅以下归档计划，执行后可在任务中心恢复。\n\n"
-            f"将把 {len(targets)} 个勾选版本移入可恢复隔离区（约 {_size_str(total)}）\n"
-            f"请核对以下实际计划（最后一个版本及受保护作品已排除）：\n"
-            + "\n".join(path for path, _ in targets)
-            + "\n确认执行同一计划？"
-        )
-        if QMessageBox.question(self, "确认移入可恢复隔离区", warn) != QMessageBox.Yes:
+        if not ScrollableListDialog.ask(
+            self, title="确认移入可恢复隔离区",
+            headline=f"将归档 {len(targets)} 个版本（约 {_size_str(total)}）",
+            lines=[path for path, _ in targets],
+            notes="已排除受保护作品和没有其他可用版本的分组。可在任务中心恢复。",
+            ok_text="确认归档",
+        ):
+            return
+        retained_versions = {}
+        if busy(self, mutating=True) or targets != self._planned_targets(retained_versions):
+            self.log.log_warning("保留版本、保护标记或任务状态已变化，请重新审阅。")
             return
         self.btn_all.setEnabled(False)
         self.progress.setValue(0)
-        self.trash_worker = TrashWorker(targets, journal=self.journal, reason="重复去重(手动勾选)")
+        self.trash_worker = TrashWorker(
+            targets, journal=self.journal, reason="重复去重(手动勾选)",
+            retained_versions=retained_versions,
+        )
         self.trash_worker.log.connect(self.log.log)
         self.trash_worker.progress.connect(self.progress.setValue)
         self.trash_worker.finished.connect(self._on_done)
-        start_task(self, self.trash_worker)
+        if not start_task(self, self.trash_worker):
+            self.btn_all.setEnabled(True)
 
     def _on_done(self, stats: dict) -> None:
-        self.btn_all.setEnabled(True)
-        self.progress.setValue(100)
-        self.log.log_success(f"本次：成功 {stats['ok']} / 失败 {stats['fail']}")
-        if stats["fail"]:
+        self.btn_all.setEnabled(not stats.get("ok"))
+        failed = stats.get("error") or stats.get("fail")
+        self.progress.setValue(0 if failed or stats.get("cancelled") else 100)
+        summary = f"本次归档成功 {stats.get('ok', 0)} 项，失败 {stats.get('fail', 0)} 项"
+        if stats.get("cancelled"):
+            self.log.log_warning("已取消。" + summary)
+        elif failed:
+            self.log.log_error(summary)
             QMessageBox.warning(
-                self, "部分失败", f"{stats['fail']} 个未能移入可恢复隔离区（原文件已保留）"
+                self, "归档未完整完成", str(stats.get("error") or summary)
             )
+        else:
+            self.log.log_success(summary)
         # 刷新已删数量；重载分组以移除已删版本
         self.summary.setText(
             f"重复组 {len(self.groups)} 个 ｜ 已删除记录 {self.journal.count()} 条"
         )
-        self._on_loaded_dedup_refresh()
+        if stats.get("ok"):
+            events.media_changed.emit([])
+            if not stats.get("cancelled"):
+                self._on_loaded_dedup_refresh()
 
     def _on_loaded_dedup_refresh(self) -> None:
         """删除后重新加载分组（后台），确保界面与磁盘一致。"""
@@ -451,7 +506,8 @@ class DedupPage(QWidget):
             th_delete=self.cfg.score_th_delete / 100,
         )
         self.analyzer.finished.connect(self._on_loaded)
-        start_task(self, self.analyzer)
+        if not start_task(self, self.analyzer):
+            self.summary.setText("归档后未能刷新分组，请重新加载。")
 
     # ── AI 判定重复组 ──
     def _ai_dedup(self) -> None:
@@ -469,7 +525,7 @@ class DedupPage(QWidget):
             return
         if getattr(self, "_dedup_ai", None) and self._dedup_ai.isRunning():
             return
-        groups = [g for g in self.groups if len(g["items"]) >= 2]
+        groups = [g for g in self.groups if not g["all_cd"] and len(g["items"]) >= 2]
         if not groups:
             QMessageBox.information(self, "无候选", "没有可判定的重复组。")
             return
@@ -514,6 +570,7 @@ class DedupPage(QWidget):
         keeps, deletes = set(data.get("keep_ids") or []), set(data.get("delete_ids") or [])
         if keeps and keeps <= valid and deletes <= valid and not (keeps & deletes):
             self._ai_predictions[group.get("group_id") or group["num"]] = dict(data)
+            self.adopt_ai.setEnabled(True)
             self.log.log_info(group["num"] + "：" + str(data.get("reason", "")))
 
     def _apply_ai_predictions(self):
@@ -555,21 +612,20 @@ class DedupPage(QWidget):
                         if child.data(0, ROLE_ITEM_ID) in prediction["delete_ids"]
                         else Qt.Unchecked,
                     )
+                self._sync_group_check(top)
         finally:
             self.tree.blockSignals(False)
+        self._selection_changed()
 
     def _on_dedup_ai_done(self, data: dict) -> None:
         self.btn_ai_dedup.setEnabled(True)
+        if data.get("cancelled"):
+            self.log.log_warning("AI 重复判定已取消。")
+            return
         if data.get("error"):
             QMessageBox.warning(self, "AI 去重判定失败", data["error"])
             return
-        self.log.log_warning("AI 去重判定完成。请人工核对勾选后点「🗑️ 删除勾选版本」执行。")
-        QMessageBox.information(
-            self,
-            "AI 去重判定完成",
-            f"已判定 {data.get('verdicts', 0)} 组。判定建议已写入日志（含每组保留哪个版本）。\n"
-            "你可结合日志核对勾选，再点「🗑️ 删除勾选版本」执行删除（进可恢复隔离区可恢复）。",
-        )
+        self.log.log_info(f"AI 给出 {len(self._ai_predictions)} 组有效建议。采纳后仍须手动审阅归档清单。")
 
     def apply_theme(self) -> None:
         """主题切换后按当前主题重绘树（颜色取自 theme）。"""
@@ -584,6 +640,10 @@ class DedupPage(QWidget):
         stop_page(self)
 
     def on_context_changed(self):
+        self._protected_paths.clear()
+        self.adopt_ai.setEnabled(False)
+        self.summary.setText("分析范围已变化，请重新加载分组。")
+        self.progress.setValue(0)
         self._ai_predictions = {}
         self._legacy_protection = {}
         self._item2id = {}

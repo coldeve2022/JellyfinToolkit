@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ui.services import busy, start_task, stop_page
+from ui.services import busy, events, start_task, stop_page
 
 import os
 import subprocess
@@ -16,7 +16,6 @@ from PySide6.QtGui import QAction, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
-    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QFrame,
@@ -40,7 +39,11 @@ from PySide6.QtWidgets import (
 
 from config import DATA_DIR, ToolkitConfig
 from ui import theme
-from ui.widgets import DragDropListWidget, InfoCard, LogPanel, FileInputActions
+from ui.disclosure import Disclosure
+from ui.glass import GlassTabWidget
+from ui.workflow import ActionBar, ActionMenu, PageHeader
+from ui.video_preflight import preview_timer
+from ui.widgets import DragDropListWidget, LogPanel, FileInputActions
 from utils.merge import (
     check_merge_compat,
     display_number_for_group,
@@ -48,8 +51,6 @@ from utils.merge import (
     discover_pending_merged_outputs,
 )
 from utils.merge_archive import (
-    add_journal_entries,
-    archive_group_for_merge,
     group_backup_dir,
     load_journal,
     rollbackable_entries,
@@ -60,6 +61,7 @@ from utils.tools import resolve_tool
 from workers.ffmpeg import find_binary  # noqa: F401 — 保留兼容入口
 from workers.merge import MergeWorker, ScanMergeWorker
 from workers.merge_archive import (
+    ArchiveBatchWorker,
     JellyfinRefreshWorker,
     LegacyMergeRenameWorker,
     RollbackWorker,
@@ -185,6 +187,7 @@ class MergePage(QWidget):
         self._merge_worker: MergeWorker | None = None
         self._trash_worker: TrashWorker | None = None
         self._rollback_worker: RollbackWorker | None = None
+        self._archive_worker: ArchiveBatchWorker | None = None
         self._legacy_worker: LegacyMergeRenameWorker | None = None
         self._jellyfin_worker: JellyfinRefreshWorker | None = None
         self._repair_scan_worker: RepairScanWorker | None = None
@@ -199,10 +202,11 @@ class MergePage(QWidget):
         self._repair_items: dict[str, dict] = {}
         self._syncing_checks: bool = False
         self._saved_checks: dict[str, int] = {}
+        self._input_revision = 0
+        self._preview_timer = preview_timer(self, lambda: self._scan(automatic=True))
         self.journal = DeleteJournal(DATA_DIR / "trash_journal.db")
-        self._archive_entries: list = load_journal()
+        self._archive_entries = None
         self._setup_ui()
-        self._refresh_rollback_list()
 
     def _backup_root_text(self) -> str:
         """真正生效的备份目录（**解析后**的绝对路径）。
@@ -224,56 +228,45 @@ class MergePage(QWidget):
     # ── UI ──
     def _setup_ui(self) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setContentsMargins(14, 12, 14, 8)
+        outer.setSpacing(8)
+        outer.addWidget(PageHeader("分集合并", "先扫描，再勾选同组分集。合并保留原片，替换前需另行确认。"))
+        self.tabs = GlassTabWidget()
+        outer.addWidget(self.tabs, 1)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
-        outer.addWidget(scroll)
+        self.tabs.addTab(scroll, "分集清单")
 
         content = QWidget()
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(10)
+        layout.setContentsMargins(10, 10, 10, 8)
+        layout.setSpacing(7)
         scroll.setWidget(content)
 
-        title = QLabel("分集合并")
-        title.setProperty("cssClass", "page-title")
-        layout.addWidget(title)
-
-        hint = InfoCard(
-            "1. 拖入目录/文件，点“扫描分集”；系统自动识别同番号分集并排除重复/多版本。\n"
-            "2. 树形列表按番号分组：顶层勾选框可整组全选；Ctrl+A 选中所有行，Space 勾选/取消，Ctrl+U 全不选，Ctrl+I 反选。\n"
-            "3. “合并勾选分集”只处理可合并/待确认/冲突组；“删除勾选文件”会删除任意状态下的已勾选文件。\n"
-            "4. 合并生成「番号 合并.mp4」，原文件不删除；合并后点“替换原文件”，确认后才备份到备份目录并改名为「番号.mp4」。"
-        )
-        layout.addWidget(hint)
-
-        layout.addWidget(QLabel("待扫描目录/文件 (支持拖入):"))
-        layout.addWidget(FileInputActions(self, self._on_files_dropped))
-        self.file_list = DragDropListWidget()
-        self.file_list.setMaximumHeight(90)
-        self.file_list.files_dropped.connect(self._on_files_dropped)
-        layout.addWidget(self.file_list)
-
         scan_row = QHBoxLayout()
-        self.btn_scan = QPushButton("🔍 扫描分集")
+        scan_row.addWidget(FileInputActions(self, self._on_files_dropped), 1)
+        self.file_list = DragDropListWidget()
+        self.file_list.setAccessibleName("待扫描文件与文件夹")
+        self.file_list.setMaximumHeight(68)
+        self.file_list.files_dropped.connect(self._on_files_dropped)
+        self.file_list.paths_changed.connect(self._invalidate_scan)
+        self.btn_scan = QPushButton("扫描分集")
+        self.btn_scan.setProperty("cssClass", "accent")
         self.btn_scan.clicked.connect(self._scan)
         scan_row.addWidget(self.btn_scan)
-        self.btn_stop = QPushButton("⏹ 停止")
+        self.btn_stop = QPushButton("停止")
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self._stop)
-        scan_row.addWidget(self.btn_stop)
-        scan_row.addStretch()
-        self.status_label = QLabel("就绪")
+        self.status_label = QLabel("添加文件或文件夹，或将它们拖入清单。")
         self.status_label.setProperty("cssClass", "muted-label")
-        scan_row.addWidget(self.status_label)
         layout.addLayout(scan_row)
+        layout.addWidget(self.file_list)
 
         self.progress = QProgressBar()
         self.progress.setValue(0)
-        layout.addWidget(self.progress)
-
-        self.summary_label = QLabel("尚未扫描")
+        self.summary_label = QLabel()
+        self.summary_label.hide()
         self.summary_label.setWordWrap(True)
         self.summary_label.setProperty("cssClass", "muted-label")
         layout.addWidget(self.summary_label)
@@ -285,24 +278,24 @@ class MergePage(QWidget):
             self.combo_filter.addItem(label, statuses)
         self.combo_filter.currentIndexChanged.connect(self._on_filter_changed)
         filter_row.addWidget(self.combo_filter)
-        filter_row.addStretch()
+        self.count_label = QLabel("可合并 0 组｜已勾选 0 个文件")
+        filter_row.addWidget(self.count_label, 1)
         self.btn_select_all = QPushButton("全选可合并")
         self.btn_select_none = QPushButton("全不选")
-        self.btn_check_selected = QPushButton("☑ 勾选选中项")
-        self.btn_uncheck_selected = QPushButton("☐ 取消勾选选中项")
+        self.btn_check_selected = QPushButton("勾选选中项")
+        self.btn_uncheck_selected = QPushButton("取消勾选选中项")
         self.btn_select_all.clicked.connect(lambda: self._on_shortcut("all"))
         self.btn_select_none.clicked.connect(lambda: self._on_shortcut("none"))
         self.btn_check_selected.clicked.connect(lambda: self._check_selected(True))
         self.btn_uncheck_selected.clicked.connect(lambda: self._check_selected(False))
-        filter_row.addWidget(self.btn_select_all)
-        filter_row.addWidget(self.btn_select_none)
-        filter_row.addWidget(self.btn_check_selected)
-        filter_row.addWidget(self.btn_uncheck_selected)
-        self.count_label = QLabel("可合并 0 组｜已勾选 0 个文件")
-        filter_row.addWidget(self.count_label)
+        self.selection_menu = ActionMenu("批量勾选", [
+            self.btn_select_all, self.btn_select_none, None, self.btn_check_selected, self.btn_uncheck_selected,
+        ])
+        filter_row.addWidget(self.selection_menu)
         layout.addLayout(filter_row)
 
         self.tree = MergeTree(self._on_shortcut)
+        self.tree.setToolTip("Ctrl+A 选中所有行，空格切换勾选，Ctrl+U 全不选，Ctrl+I 反选。")
         self.tree.set_menu_builder(self._build_tree_menu)
         self.tree.setColumnCount(6)
         self.tree.setHeaderLabels(["番号 / 分集", "状态", "时长", "大小", "说明", "处理状态"])
@@ -330,95 +323,148 @@ class MergePage(QWidget):
         self.tree.itemChanged.connect(self._on_tree_item_changed)
         layout.addWidget(self.tree, 1)
 
-        action_row = QHBoxLayout()
-        self.btn_merge_checked = QPushButton("▶ 合并勾选分集")
+        self.btn_merge_checked = QPushButton("合并勾选分集")
         self.btn_merge_checked.setEnabled(False)
         self.btn_merge_checked.clicked.connect(self._merge_checked)
-        action_row.addWidget(self.btn_merge_checked)
-
-        self.btn_delete_checked = QPushButton("🗑️ 删除勾选文件")
+        self.btn_delete_checked = QPushButton("删除勾选文件…")
+        self.btn_delete_checked.setToolTip("适用于所有状态。确认前请核对勾选范围。")
         self.btn_delete_checked.setEnabled(False)
         self.btn_delete_checked.clicked.connect(self._delete_checked)
-        action_row.addWidget(self.btn_delete_checked)
 
-        self.btn_rediscover = QPushButton("🔎 检测未替换合并")
+        self.btn_rediscover = QPushButton("检测未替换合并")
         self.btn_rediscover.setToolTip(
             "重新扫描当前目录中已生成、还没替换原文件的「番号 合并.mp4」，无需重新合并。"
         )
         self.btn_rediscover.clicked.connect(self._rediscover_pending)
-        action_row.addWidget(self.btn_rediscover)
 
-        self.btn_legacy = QPushButton("🧹 整理旧合并")
+        self.btn_legacy = QPushButton("整理旧合并")
         self.btn_legacy.setToolTip(
             "扫描旧「番号 合并.mp4」，改名为「番号.mp4」并同步 NFO，随后刷新 Jellyfin。"
         )
         self.btn_legacy.clicked.connect(self._legacy_rename_clicked)
-        action_row.addWidget(self.btn_legacy)
 
-        self.btn_replace = QPushButton("🗂️ 替换原文件…")
+        self.btn_replace = QPushButton("替换原文件…")
         self.btn_replace.setEnabled(False)
         self.btn_replace.clicked.connect(self._replace_merged)
-        action_row.addWidget(self.btn_replace)
-        action_row.addStretch()
-        layout.addLayout(action_row)
-
         self.log_panel = LogPanel()
-        self.log_panel.setMaximumHeight(130)
-        layout.addWidget(self.log_panel)
+        log = QWidget()
+        log_layout = QVBoxLayout(log)
+        log_layout.setContentsMargins(0, 0, 0, 0)
+        self.log_panel.setFixedHeight(108)
+        log_layout.addWidget(self.log_panel)
+        self.logs = Disclosure("处理日志", log)
+        outer.addWidget(self.logs)
+        self._action_footer = ActionBar(
+            self.btn_merge_checked, secondary=(self.btn_replace,), running=(self.btn_stop,),
+            status=self.status_label, progress=self.progress,
+            more=(self.btn_rediscover, None, self.btn_delete_checked),
+        )
+        outer.addWidget(self._action_footer)
 
-        rollback_box = QGroupBox("回滚备份（可勾选单个文件恢复）")
+        rollback_box = QWidget()
         rb_layout = QVBoxLayout(rollback_box)
+        self.rollback_hint = QLabel()
+        self.rollback_hint.setWordWrap(True)
+        rb_layout.addWidget(self.rollback_hint)
         self.rollback_list = QListWidget()
-        self.rollback_list.setMaximumHeight(110)
         self.rollback_list.setToolTip(
             "勾选要恢复的原文件/同名 sidecar，点击下方按钮恢复到原始路径。"
         )
         rb_layout.addWidget(self.rollback_list)
-        self.btn_rollback = QPushButton("↩ 回滚选中文件")
+        self.btn_rollback = QPushButton("恢复勾选文件…")
         self.btn_rollback.setEnabled(False)
         self.btn_rollback.clicked.connect(self._rollback_selected)
         rb_layout.addWidget(self.btn_rollback)
-        layout.addWidget(rollback_box)
-
         self.rollback_list.itemChanged.connect(self._update_rollback_button)
 
-        repair_box = QGroupBox("修复已损坏的旧合并（自动回滚 → 删除坏文件 → 重新合并 → 重新替换）")
+        repair_box = QWidget()
         repair_layout = QVBoxLayout(repair_box)
+        intro = QLabel("检测旧合并后，勾选需要修复的项目。确认后将恢复原分集、重新合并并替换旧文件。")
+        intro.setWordWrap(True)
+        repair_layout.addWidget(intro)
         repair_btn_row = QHBoxLayout()
-        self.btn_repair_scan = QPushButton("📋 列出已处理合并（不校验）")
+        self.btn_repair_scan = QPushButton("列出旧合并")
+        self.btn_repair_scan.setToolTip("只列出已处理记录，不判断文件是否损坏。")
         self.btn_repair_scan.clicked.connect(self._list_repairs_quick)
         repair_btn_row.addWidget(self.btn_repair_scan)
-        self.btn_repair_check = QPushButton("🔎 轻量检测损坏（不解码）")
+        self.btn_repair_check = QPushButton("检测损坏")
+        self.btn_repair_check.setToolTip("轻量检测，不进行完整解码。")
         self.btn_repair_check.clicked.connect(self._scan_repairs)
         repair_btn_row.addWidget(self.btn_repair_check)
         self.btn_repair_select_all = QPushButton("全选")
         self.btn_repair_select_all.clicked.connect(lambda: self._repair_set_checks(True))
-        repair_btn_row.addWidget(self.btn_repair_select_all)
         self.btn_repair_select_none = QPushButton("全不选")
         self.btn_repair_select_none.clicked.connect(lambda: self._repair_set_checks(False))
-        repair_btn_row.addWidget(self.btn_repair_select_none)
-        repair_btn_row.addStretch()
-        self.btn_repair_all = QPushButton("▶ 一键修复全部")
+        self.btn_repair_all = QPushButton("审阅全部旧合并并修复…")
         self.btn_repair_all.clicked.connect(self._repair_all_quick)
-        repair_btn_row.addWidget(self.btn_repair_all)
-        self.btn_repair_start = QPushButton("▶ 开始修复选中项")
+        repair_btn_row.addStretch()
+        self.repair_menu = ActionMenu("更多操作", [
+            self.btn_repair_select_all, self.btn_repair_select_none, None,
+            self.btn_legacy, self.btn_repair_all,
+        ])
+        repair_btn_row.addWidget(self.repair_menu)
+        repair_layout.addLayout(repair_btn_row)
+        self.btn_repair_start = QPushButton("修复勾选项…")
+        self.btn_repair_start.setProperty("cssClass", "accent")
         self.btn_repair_start.setEnabled(False)
         self.btn_repair_start.clicked.connect(self._start_repairs)
-        repair_btn_row.addWidget(self.btn_repair_start)
-        repair_layout.addLayout(repair_btn_row)
 
         self.repair_list = QListWidget()
-        self.repair_list.setMaximumHeight(160)
         self.repair_list.setToolTip(
             "扫描后勾选要修复的旧合并；每个番号会恢复原分集、删除坏文件并重新合并替换。"
         )
         repair_layout.addWidget(self.repair_list)
-        self.repair_status_label = QLabel("尚未扫描")
+        self.repair_status_label = QLabel("尚未读取合并记录。")
+        self.repair_status_label.setWordWrap(True)
         self.repair_status_label.setProperty("cssClass", "muted-label")
         repair_layout.addWidget(self.repair_status_label)
-        layout.addWidget(repair_box)
-
+        repair_layout.addWidget(self.btn_repair_start)
         self.repair_list.itemChanged.connect(self._update_repair_buttons)
+        self.tabs.addTab(repair_box, "旧合并修复")
+        self.tabs.addTab(rollback_box, "备份恢复")
+        self.maintenance = QWidget()
+        maintenance_row = QHBoxLayout(self.maintenance)
+        maintenance_row.setContentsMargins(0, 0, 0, 0)
+        mirror = QProgressBar()
+        mirror.setValue(0)
+        self.progress.valueChanged.connect(mirror.setValue)
+        maintenance_row.addWidget(mirror, 1)
+        self.maintenance_stop = QPushButton("停止")
+        self.maintenance_stop.clicked.connect(self._stop)
+        maintenance_row.addWidget(self.maintenance_stop)
+        outer.addWidget(self.maintenance)
+        self.maintenance.hide()
+        self.tabs.currentChanged.connect(self._switch_tab)
+
+    def _switch_tab(self, index):
+        self._action_footer.setVisible(index == 0)
+        self.maintenance.setVisible(index != 0 and self.btn_stop.isEnabled())
+        if index == 2:
+            self._sync_archives()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._archive_entries is not None:
+            self._sync_archives()
+
+    def _sync_archives(self):
+        """Task Center may have restored a whole session while this page was hidden."""
+        latest = load_journal()
+        if latest != self._archive_entries:
+            self._archive_entries = latest
+            self._refresh_rollback_list()
+            restored = {entry["session_id"] for entry in latest
+                        if entry.get("session_id") and entry.get("kind") == "merged_output"
+                        and entry.get("rolled_back")}
+            for number, info in list(self._merged.items()):
+                if any(row.get("session_id") in restored for row in info.get("entries", [])):
+                    del self._merged[number]
+                    self.status_label.setText("合并替换已恢复。请重新扫描或检测未替换的合并产物。")
+                    self._populate_tree()
+
+    def _set_stop_enabled(self, enabled):
+        self.btn_stop.setEnabled(enabled)
+        self.maintenance.setVisible(self.tabs.currentIndex() != 0 and enabled)
 
     def _rediscover_pending(self) -> None:
         """手动重新发现未替换合并，用于合并文件是在本软件之外生成/移动的情况。"""
@@ -426,14 +472,9 @@ class MergePage(QWidget):
             QMessageBox.warning(self, "提示", "有任务正在进行，请稍候或先停止！")
             return
         if not self._group_map:
-            QMessageBox.information(self, "提示", "请先扫描分集，再进行检测。")
+            self.status_label.setText("请先扫描分集，再进行检测。")
             return
         self._discover_pending_merged_outputs()
-        self._populate_tree()
-        found = sum(1 for info in self._merged.values() if not info.get("archived"))
-        self.status_label.setText(f"已重新检测未替换合并：{found} 个")
-        self.log_panel.log_success(f"重新检测到 {found} 个未替换的合并文件")
-        self._update_counts()
 
     # ── 树菜单 ──
     def _build_tree_menu(self, menu: QMenu, item, selected_items) -> None:
@@ -486,8 +527,33 @@ class MergePage(QWidget):
     def _on_files_dropped(self, paths) -> None:
         if busy(self):
             return
-        for p in paths:
-            self.file_list.add_item(os.path.basename(p), p)
+        before = self.file_list.count()
+        self.file_list.add_items((os.path.basename(p) or p, p) for p in paths)
+        count = self.file_list.count()
+        if count == before:
+            return
+        if 2 <= count <= 8 and all(Path(p).suffix.lower() in {".mp4", ".mkv", ".mov", ".ts", ".webm"}
+                                   for p in self.file_list.get_all_paths()):
+            self.status_label.setText("正在准备连续分集预检，手动扫描可检查全部内容。")
+            self._preview_timer.start()
+        else:
+            self.status_label.setText("连续 CD 分集支持自动预检（2–8 个本地文件），其他输入请点「扫描分集」。")
+
+    def _invalidate_scan(self, *_):
+        """An old group must never remain deletable after its input was removed."""
+        self._preview_timer.stop()
+        self._input_revision += 1
+        self._plan = None
+        self._group_map.clear()
+        self._merged.clear()
+        self._saved_checks.clear()
+        self._populate_tree()
+        self.progress.setValue(0)
+        self.summary_label.hide()
+        self.summary_label.setToolTip("")
+        self.status_label.setText(
+            f"已添加 {self.file_list.count()} 项，可以扫描分集。" if self.file_list.count() else "等待添加文件"
+        )
 
     def _collect_options(self) -> dict:
         return {
@@ -501,51 +567,82 @@ class MergePage(QWidget):
             "exclude_path_keywords": self.cfg.exclude_path_keywords,
         }
 
-    def _scan(self) -> None:
+    def _scan(self, *, automatic=False) -> None:
+        self._preview_timer.stop()
+        if automatic and self.tabs.currentIndex() != 0:
+            self.status_label.setText("已保留输入，请点「扫描分集」继续。")
+            return
         roots = self.file_list.get_all_paths()
         if not roots:
-            QMessageBox.warning(self, "提示", "请先拖入要扫描的目录或文件！")
+            self.status_label.setText("请先添加文件或文件夹。")
             return
         if self._any_worker_running():
+            if automatic:
+                self.status_label.setText("已有任务在运行，请稍后手动扫描。")
+                return
             QMessageBox.warning(self, "提示", "有任务正在进行，请稍候或先停止！")
             return
-        ffmpeg = resolve_tool("ffmpeg") or ""
+        ffmpeg = "" if automatic else resolve_tool("ffmpeg") or ""
         ffprobe = _resolve_ffprobe(ffmpeg)
         if not ffprobe:
+            if automatic:
+                self.status_label.setText("未找到 ffprobe，请先在设置中指定工具后手动扫描。")
+                return
             QMessageBox.warning(
                 self,
                 "缺少 ffprobe",
                 "未找到 ffprobe，无法扫描分集参数。请安装 FFmpeg 并加入 PATH。",
             )
             return
-        if ffmpeg:
+        if automatic:
+            self.log_panel.log("仅预检选定的本地分集，不搜索同目录的其他文件。")
+        elif ffmpeg:
             self.log_panel.log("画面指纹去重已启用")
         else:
             self.log_panel.log_warning("未找到 ffmpeg，画面指纹去重关闭；仅按文件大小/哈希去重。")
+        self._invalidate_scan()
         self.btn_scan.setEnabled(False)
-        self.btn_stop.setEnabled(True)
+        self._set_stop_enabled(True)
         self.progress.setValue(0)
         self.status_label.setText("正在扫描…")
         self._scan_worker = ScanMergeWorker(
             roots, ffmpeg or "", ffprobe or "", self._collect_options()
         )
+        self._scan_worker.input_revision = self._input_revision
+        self._scan_worker.settings = copy.deepcopy(self._collect_options())
+        self._scan_worker.automatic = automatic
+        self._scan_worker.manual_required.connect(self.status_label.setText)
         self._scan_worker.log.connect(self.log_panel.log)
         self._scan_worker.progress.connect(self.progress.setValue)
         self._scan_worker.plan_ready.connect(self._on_plan_ready)
         self._scan_worker.error.connect(self._on_scan_error)
         self._scan_worker.finished.connect(self._on_scan_finished)
-        start_task(self, self._scan_worker)
+        if not start_task(self, self._scan_worker, "只读分集预检" if automatic else "扫描分集"):
+            self.status_label.setText("未能启动扫描，请查看任务中心。")
+            self._on_scan_finished()
 
     def _on_scan_error(self, msg: str) -> None:
+        self.status_label.setText("检查失败，请查看日志后重试「扫描分集」。")
         self.log_panel.log_error(msg)
-        QMessageBox.warning(self, "扫描失败", msg)
 
     def _on_scan_finished(self) -> None:
+        if getattr(self._scan_worker, "_stopped", False):
+            self.status_label.setText("已停止扫描")
         self.btn_scan.setEnabled(True)
-        self.btn_stop.setEnabled(False)
+        self._set_stop_enabled(False)
+        if getattr(self._scan_worker, "automatic", False):
+            self.progress.hide()
         self._scan_worker = None
 
     def _on_plan_ready(self, plan) -> None:
+        sender = self.sender()
+        if (getattr(sender, "input_revision", self._input_revision) != self._input_revision
+                or getattr(sender, "_stopped", False)):
+            return
+        if sender and sender.settings != self._collect_options():
+            self.status_label.setText("扫描设置已更改，请重新扫描。")
+            return
+        self._plan_settings = copy.deepcopy(self._collect_options())
         self._plan = plan
         self._merged = {}
         self._saved_checks = {}
@@ -554,7 +651,6 @@ class MergePage(QWidget):
         self.combo_filter.blockSignals(False)
         self._current_filter = None
         self._group_map = {g.number: g for g in plan.groups}
-        self._discover_pending_merged_outputs()
         self._populate_tree()
         self._refresh_summary()
         self.status_label.setText("扫描完成")
@@ -563,24 +659,49 @@ class MergePage(QWidget):
             f"待确认 {self._plan.stats.get('needs_review', 0)}，"
             f"单文件已略过 {self._plan.stats.get('skip', 0)}"
         )
+        if getattr(sender, "automatic", False):
+            if plan.stats.get("ready") == len(plan.groups):
+                self.summary_label.hide()
+                self.tree.setMinimumHeight(115)
+            self.status_label.setText("预检完成，可审阅勾选项。要查找旧合并，请用「更多操作」。")
+        else:
+            self._discover_pending_merged_outputs()
 
     def _discover_pending_merged_outputs(self) -> None:
         if not self._group_map:
             return
+        self._merged = {k: v for k, v in self._merged.items()
+                        if not v.get("use_tree_selection") or v.get("archived")}
+        self._update_counts()
         groups = copy.deepcopy(list(self._group_map.values()))
         self._discover_worker = CallWorker(lambda cancel: discover_pending_merged_outputs(groups))
+        self._discover_worker.input_revision = self._input_revision
         self._discover_worker.result.connect(self._show_pending_outputs)
-        self._discover_worker.error.connect(self.log_panel.log_error)
-        start_task(self, self._discover_worker, "检测未替换合并产物")
+        self._discover_worker.error.connect(self._discovery_error)
+        if start_task(self, self._discover_worker, "检测未替换合并产物"):
+            self.status_label.setText("正在检测未替换合并产物…")
+        else:
+            self.status_label.setText("未能启动检测，请查看任务中心。")
+
+    def _discovery_error(self, message):
+        self.status_label.setText("未替换产物检测失败，详见日志。")
+        self.log_panel.log_error(message)
 
     def _show_pending_outputs(self, discovered):
+        if getattr(self.sender(), "input_revision", self._input_revision) != self._input_revision:
+            return
         for number, info in discovered.items():
+            if number in self._merged:
+                continue
             info["archived"] = False
             info["use_tree_selection"] = True
             self._merged[number] = info
         self._populate_tree()
         self._update_counts()
-        self.status_label.setText(f"检测到 {len(discovered)} 个未替换合并产物")
+        self.status_label.setText(
+            f"检测到 {len(discovered)} 个未替换合并产物。"
+            + ("请核对原分集后替换。" if discovered else "勾选同组至少两个分集后即可合并。")
+        )
         if discovered:
             self.log_panel.log_success(
                 f"发现 {len(discovered)} 个未替换合并产物，可审阅后替换原文件。"
@@ -589,6 +710,7 @@ class MergePage(QWidget):
     def _refresh_summary(self) -> None:
         if not self._plan:
             return
+        self.summary_label.show()
         from collections import Counter
 
         counts = Counter(g.status for g in self._plan.groups)
@@ -962,6 +1084,10 @@ class MergePage(QWidget):
 
     # ── 合并 ──
     def _merge_checked(self) -> None:
+        if hasattr(self, "_plan_settings") and self._plan_settings != self._collect_options():
+            self._invalidate_scan()
+            self.status_label.setText("扫描设置已更改，请重新扫描。")
+            return
         tasks = self._checked_merge_groups()
         if not tasks:
             QMessageBox.information(self, "提示", "请先在树中勾选至少两个分集。")
@@ -983,16 +1109,23 @@ class MergePage(QWidget):
         first_group, first_paths = tasks[0]
         first_label = display_number_for_group(first_group) or first_group.number
         out_dir = str(Path(first_paths[0]).parent)
-        ext = self.cfg.merge_output_container
+        from utils.merge_executor import choose_merge_container
+        containers = []
         options = self._collect_options()
         need_reencode = False
         for group, paths in tasks:
             path_set = set(paths)
             parts = [p for p in group.parts if p.path in path_set]
             parts.sort(key=lambda p: p.part_index)
+            try:
+                containers.append(choose_merge_container(parts, self.cfg.merge_output_container))
+            except ValueError as exc:
+                self.status_label.setText(f"不能安全合并：{exc}")
+                return
             if len(parts) >= 2 and not check_merge_compat(parts)[0]:
                 need_reencode = True
-                break
+        ext = containers[0]
+        formats = "、".join(dict.fromkeys(containers))
         transcode_hint = (
             "\n\n⚠️ 检测到部分分集参数不一致（帧率/采样率/分辨率等）。"
             "将先转码统一后再合并，会占用较多 CPU、耗时较长。"
@@ -1003,7 +1136,7 @@ class MergePage(QWidget):
             self,
             "确认合并",
             f"将拼接 {len(tasks)} 个分集组（共 {n_parts} 个分集），"
-            f"输出 {ext}，不重编码。\n输出示例：{out_dir}\\{first_label} 合并.{ext}\n"
+            f"输出格式 {formats}。\n输出示例：{out_dir}\\{first_label} 合并.{ext}\n"
             "原文件不会删除，合并完成后再由你确认是否替换。"
             f"{transcode_hint}\n继续？",
             QMessageBox.Yes | QMessageBox.No,
@@ -1014,7 +1147,7 @@ class MergePage(QWidget):
         if need_reencode:
             options["merge_allow_reencode_fallback"] = True
         self.btn_merge_checked.setEnabled(False)
-        self.btn_stop.setEnabled(True)
+        self._set_stop_enabled(True)
         self.progress.setValue(0)
         self.status_label.setText("正在合并…")
         self._merge_worker = MergeWorker([group for group, _ in tasks], ffmpeg, options, ffprobe)
@@ -1022,7 +1155,10 @@ class MergePage(QWidget):
         self._merge_worker.progress.connect(self.progress.setValue)
         self._merge_worker.group_done.connect(self._on_group_done)
         self._merge_worker.finished.connect(self._on_merge_finished)
-        start_task(self, self._merge_worker)
+        if not start_task(self, self._merge_worker):
+            self._set_stop_enabled(False)
+            self._update_counts()
+            self.status_label.setText("合并未启动，请查看任务中心。")
 
     def _on_group_done(self, number: str, ok: bool, msg: str) -> None:
         if not ok:
@@ -1055,10 +1191,18 @@ class MergePage(QWidget):
         return list(group.selected_paths) if group else []
 
     def _on_merge_finished(self) -> None:
+        stats = getattr(self._merge_worker, "stats", {})
+        stopped = getattr(self._merge_worker, "_stopped", False)
         self._merge_worker = None
         self._update_counts()
-        self.btn_stop.setEnabled(False)
-        self.status_label.setText("合并结束")
+        self._set_stop_enabled(False)
+        if stopped:
+            self.status_label.setText("已停止合并。请检查已生成的产物。")
+        elif stats.get("error") or stats.get("fail"):
+            self.status_label.setText("合并有失败项，请查看处理日志。")
+            self.logs.toggle.setChecked(True)
+        else:
+            self.status_label.setText("已生成合并视频，原分集仍保留。可核对后选择「替换原文件」。")
 
     # ── 删除勾选文件 ──
     def _delete_checked(self) -> None:
@@ -1110,7 +1254,7 @@ class MergePage(QWidget):
             return
         self._trash_groups = group_map
         self._trash_paths = [path for path, _ in targets]
-        self.btn_stop.setEnabled(True)
+        self._set_stop_enabled(True)
         self.btn_delete_checked.setEnabled(False)
         self.btn_merge_checked.setEnabled(False)
         self.progress.setValue(0)
@@ -1121,17 +1265,21 @@ class MergePage(QWidget):
         start_task(self, self._trash_worker)
 
     def _on_trash_done(self, stats: dict) -> None:
-        self.btn_stop.setEnabled(False)
-        self.progress.setValue(100)
-        self.log_panel.log_success(
-            f"可恢复隔离区操作完成：成功 {stats.get('ok', 0)} / 失败 {stats.get('fail', 0)}"
-        )
+        self._set_stop_enabled(False)
+        interrupted = stats.get("cancelled") or stats.get("error")
+        if not interrupted:
+            self.progress.setValue(100)
+        title = "隔离已停止" if interrupted else "隔离结束"
+        self.status_label.setText(f"{title}：成功 {stats.get('ok', 0)} / 失败 {stats.get('fail', 0)}")
+        self.log_panel.log(self.status_label.text())
         if stats.get("fail"):
             QMessageBox.warning(
                 self, "部分失败", f"{stats.get('fail')} 个文件未能移入可恢复隔离区（原文件已保留）"
             )
         fail_paths = {path for path, _ in stats.get("fails", [])}
-        removed = [p for p in self._trash_paths if p not in fail_paths]
+        # The worker consumes the queue in order and may stop early.
+        # Unattempted paths are not failures, but were not quarantined either.
+        removed = [p for p in self._trash_paths if p not in fail_paths][:stats.get("ok", 0)]
         if removed:
             affected = {}
             for path in removed:
@@ -1148,6 +1296,7 @@ class MergePage(QWidget):
                     group.issues = ["删除后剩余分集不足 2 个"]
             self._populate_tree()
             self._refresh_summary()
+            events.media_changed.emit([])
         self._trash_groups = {}
         self._trash_paths = []
         self._trash_worker = None
@@ -1179,6 +1328,9 @@ class MergePage(QWidget):
         buttons = QDialogButtonBox(QDialogButtonBox.Yes | QDialogButtonBox.No)
         buttons.button(QDialogButtonBox.Yes).setText("确认替换")
         buttons.button(QDialogButtonBox.No).setText("取消")
+        buttons.button(QDialogButtonBox.Yes).setAutoDefault(False)
+        buttons.button(QDialogButtonBox.No).setDefault(True)
+        buttons.button(QDialogButtonBox.No).setFocus()
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
@@ -1230,45 +1382,20 @@ class MergePage(QWidget):
         self._archive_batch(pending)
 
     def _archive_batch(self, pending):
-        cfg = copy.deepcopy(self.cfg)
-        tasks = copy.deepcopy(pending)
-
-        def archive(cancel):
-            results = []
-            for number, info in tasks:
-                if cancel():
-                    break
-                label = info.get("display_number") or number
-                ok, entries, errors, output = archive_group_for_merge(
-                    cfg,
-                    label,
-                    info.get("originals") or [],
-                    info.get("output") or "",
-                    should_stop=cancel,
-                )
-                if ok:
-                    add_journal_entries(entries)
-                results.append(
-                    {
-                        "number": number,
-                        "ok": ok,
-                        "entries": entries,
-                        "errors": errors,
-                        "output": output,
-                    }
-                )
-            return {
-                "results": results,
-                "fail": sum(not row["ok"] for row in results),
-                "cancelled": cancel(),
-            }
-
-        self._archive_worker = CallWorker(archive)
+        self._archive_worker = ArchiveBatchWorker(copy.deepcopy(self.cfg), copy.deepcopy(pending))
         self._archive_worker.result.connect(self._on_archive_batch)
-        self._archive_worker.error.connect(self.log_panel.log_error)
-        start_task(self, self._archive_worker, "备份分集并安装已审核合并产物", mutating=True)
+        self._archive_worker.progress.connect(self.progress.setValue)
+        self.btn_replace.setEnabled(False)
+        self.progress.setValue(0)
+        self._set_stop_enabled(True)
+        self.status_label.setText("正在备份原分集并安装合并产物…")
+        if not start_task(self, self._archive_worker, "备份分集并安装已审核合并产物", mutating=True):
+            self._set_stop_enabled(False)
+            self._update_counts()
+            self.status_label.setText("未能启动替换，请查看任务中心。")
 
     def _on_archive_batch(self, data):
+        self._set_stop_enabled(False)
         for row in data["results"]:
             if not row["ok"]:
                 self.log_panel.log_error("替换失败：" + "；".join(row["errors"]))
@@ -1278,9 +1405,18 @@ class MergePage(QWidget):
                 info.update(archived=True, output=row["output"], entries=row["entries"])
                 self._mark_top_archived(row["number"])
             self.log_panel.log_success("已替换并留存备份：" + row["output"])
+        installed = sum(bool(row["ok"]) for row in data["results"])
+        outcome = "替换已停止" if data.get("cancelled") else "替换结束"
+        self.status_label.setText(f"{outcome} · 已安装 {installed} 组 · 失败 {data.get('fail', 0)} 组")
+        if data.get("error"):
+            self.log_panel.log_error(data["error"])
+            self.logs.toggle.setChecked(True)
+        self._update_counts()
         self._archive_entries = load_journal()
         self._refresh_rollback_list()
-        if any(row["ok"] for row in data["results"]):
+        if data["results"]:
+            events.media_changed.emit([])
+        if installed and not data.get("cancelled"):
             after_stopped(self, self._request_jellyfin_refresh)
 
     def _request_jellyfin_refresh(self) -> None:
@@ -1341,6 +1477,10 @@ class MergePage(QWidget):
             item.setData(Qt.UserRole, e.get("id"))
             item.setToolTip(f"原路径：{e.get('original_path')}\n备份路径：{e.get('backup_path')}")
             self.rollback_list.addItem(item)
+        self.rollback_hint.setText(
+            "勾选要恢复的原分集或关联文件。恢复到原始路径时保留合并后的视频。"
+            if self.rollback_list.count() else "暂无可恢复的备份。替换原文件后，可在此逐项恢复。"
+        )
         self._update_rollback_button()
 
     def _update_rollback_button(self) -> None:
@@ -1351,7 +1491,7 @@ class MergePage(QWidget):
         self.btn_rollback.setEnabled(checked)
 
     def _checked_rollback_entries(self) -> list:
-        by_id = {e.get("id"): e for e in self._archive_entries}
+        by_id = {e.get("id"): e for e in self._archive_entries or []}
         out = []
         for i in range(self.rollback_list.count()):
             item = self.rollback_list.item(i)
@@ -1382,7 +1522,7 @@ class MergePage(QWidget):
         if self._rollback_worker and self._rollback_worker.isRunning():
             QMessageBox.warning(self, "提示", "回滚正在进行中。")
             return
-        self.btn_stop.setEnabled(True)
+        self._set_stop_enabled(True)
         self.btn_rollback.setEnabled(False)
         self.progress.setValue(0)
         self._rollback_worker = RollbackWorker(entries)
@@ -1392,17 +1532,19 @@ class MergePage(QWidget):
         start_task(self, self._rollback_worker)
 
     def _on_rollback_done(self, stats: dict) -> None:
-        self.btn_stop.setEnabled(False)
-        self.progress.setValue(100)
-        self.log_panel.log_success(
-            f"回滚完成：成功 {stats.get('ok', 0)} / 失败 {stats.get('fail', 0)}"
-        )
+        self._set_stop_enabled(False)
+        if not stats.get("cancelled"):
+            self.progress.setValue(100)
+        if stats.get("ok"):
+            events.media_changed.emit([])
         if stats.get("fail"):
             QMessageBox.warning(
                 self, "部分失败", f"{stats.get('fail')} 个文件恢复失败（备份文件仍保留）"
             )
         self._archive_entries = load_journal()
         self._refresh_rollback_list()
+        state = "恢复已停止" if stats.get("cancelled") else "恢复结束"
+        self.rollback_hint.setText(f"{state} · 成功 {stats.get('ok', 0)} · 失败 {stats.get('fail', 0)}")
         self._rollback_worker = None
 
     # ── 已损坏旧合并修复 ──
@@ -1425,7 +1567,8 @@ class MergePage(QWidget):
             self.repair_list.addItem(li)
         self.repair_list.blockSignals(False)
         self.repair_status_label.setText(
-            f"已列出 {len(items)} 个已处理合并，默认全选；可手动取消个别项后开始修复。"
+            f"已列出 {len(items)} 个旧合并，尚未检查损坏。默认全选，请核对范围。"
+            if items else "暂无已处理的旧合并。"
         )
         self.btn_repair_start.setEnabled(True)
         self._update_repair_buttons()
@@ -1455,7 +1598,7 @@ class MergePage(QWidget):
         self.btn_repair_check.setEnabled(False)
         self.btn_repair_start.setEnabled(False)
         self.btn_repair_all.setEnabled(False)
-        self.btn_stop.setEnabled(True)
+        self._set_stop_enabled(True)
         self.repair_status_label.setText("正在扫描并校验…")
         self.progress.setValue(0)
         self._repair_scan_worker = RepairScanWorker(ffmpeg, load_journal(), ffprobe or "")
@@ -1484,7 +1627,7 @@ class MergePage(QWidget):
         self.repair_list.blockSignals(False)
 
     def _on_repair_scan_finished(self, stats: dict) -> None:
-        self.btn_stop.setEnabled(False)
+        self._set_stop_enabled(False)
         self.btn_repair_scan.setEnabled(True)
         self.btn_repair_check.setEnabled(True)
         self._repair_scan_worker = None
@@ -1553,7 +1696,7 @@ class MergePage(QWidget):
         self.btn_repair_scan.setEnabled(False)
         self.btn_repair_check.setEnabled(False)
         self.btn_repair_all.setEnabled(False)
-        self.btn_stop.setEnabled(True)
+        self._set_stop_enabled(True)
         self.progress.setValue(0)
         self.repair_status_label.setText(f"正在修复 {len(items)} 个合并…")
         self._repair_worker = RepairMergeWorker(
@@ -1574,7 +1717,7 @@ class MergePage(QWidget):
                 break
 
     def _on_repair_finished(self, stats: dict) -> None:
-        self.btn_stop.setEnabled(False)
+        self._set_stop_enabled(False)
         self.progress.setValue(100)
         ok = stats.get("ok", 0)
         fail = stats.get("fail", 0)
@@ -1657,7 +1800,7 @@ class MergePage(QWidget):
         self.btn_legacy.setEnabled(False)
         self.btn_scan.setEnabled(False)
         self.btn_rediscover.setEnabled(False)
-        self.btn_stop.setEnabled(True)
+        self._set_stop_enabled(True)
         self.progress.setValue(0)
         self.status_label.setText(f"正在整理 {len(items)} 个旧合并…")
         self._legacy_worker = LegacyMergeRenameWorker(
@@ -1679,7 +1822,7 @@ class MergePage(QWidget):
 
     def _on_legacy_finished(self, stats: dict) -> None:
         self._legacy_worker = None
-        self.btn_stop.setEnabled(False)
+        self._set_stop_enabled(False)
         self.btn_legacy.setEnabled(True)
         self.btn_scan.setEnabled(True)
         self.btn_rediscover.setEnabled(True)
@@ -1697,6 +1840,10 @@ class MergePage(QWidget):
 
     # ── 停止/清理 ──
     def _stop(self) -> None:
+        self._preview_timer.stop()
+        if self._archive_worker and self._archive_worker.isRunning():
+            self._archive_worker.stop()
+            self.status_label.setText("已请求停止替换，正在等待当前分组完成或回滚。")
         if self._merge_worker and self._merge_worker.isRunning():
             self._merge_worker.stop()
             self.log_panel.log_warning("已请求停止合并，正在结束当前 ffmpeg，原文件不受影响")
@@ -1720,7 +1867,8 @@ class MergePage(QWidget):
             self.log_panel.log_warning("已请求停止旧合并整理")
         if self._jellyfin_worker and self._jellyfin_worker.isRunning():
             self._jellyfin_worker.stop()
-        self.btn_stop.setEnabled(False)
+        self._set_stop_enabled(False)
 
     def shutdown(self) -> None:
+        self._preview_timer.stop()
         stop_page(self)

@@ -101,11 +101,11 @@ def update_jellyfin_db_tags(
 
             snapshot_sqlite(db, backup_path)
             _log(f"📦 已备份 Jellyfin 数据库: {backup_path.name}")
-        except OSError as e:
+        except (OSError, sqlite3.Error) as e:
             return False, f"数据库备份失败: {e}"
 
     try:
-        conn = sqlite3.connect(str(db), timeout=15)
+        conn = sqlite3.connect(db.resolve().as_uri() + "?mode=rw", uri=True, timeout=15)
         conn.execute("PRAGMA busy_timeout=15000")
         cur = conn.cursor()
         try:
@@ -123,14 +123,16 @@ def update_jellyfin_db_tags(
                 return False, "数据库含独立标签关联表，请通过服务器 API 更新以保证索引一致"
             conn.execute("BEGIN IMMEDIATE")
             cur.execute(
-                "SELECT Id, Genres, Tags FROM BaseItems WHERE Path = ? COLLATE NOCASE LIMIT 1",
+                "SELECT Id, Genres, Tags FROM BaseItems WHERE Path = ? COLLATE NOCASE LIMIT 2",
                 (str(video_path),),
             )
-            row = cur.fetchone()
-            if not row:
+            rows = cur.fetchall()
+            if not rows:
                 return False, f"数据库中未找到视频: {Path(video_path).name}"
+            if len(rows) != 1:
+                return False, f"多个条目匹配视频，未写入标签: {Path(video_path).name}"
 
-            item_id, genres, tags = row
+            item_id, genres, tags = rows[0]
             genres_list = split_tag_list(genres)
             tags_list = split_tag_list(tags)
             new_genres = replace_state_tags(genres_list)

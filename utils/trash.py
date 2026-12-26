@@ -32,12 +32,12 @@ def trash_file(path: str, *, should_stop=None) -> tuple[bool, str]:
     )
 
 
-def list_quarantine():
+def list_quarantine(*, records=None):
     from utils.file_ops import OperationJournal
 
     return [
         entry
-        for entry in OperationJournal().all()
+        for entry in (OperationJournal().all() if records is None else records)
         if entry["kind"] == "quarantine"
         and entry["state"] != "rolled_back"
         and Path(entry.get("target") or "").is_file()

@@ -81,13 +81,17 @@ class DeckState:
     # ── 跳过(搁置) ──
     def skipped(self) -> set[str]:
         if self._skips:
-            return set(self._skips.all())
+            from utils.labels import feedback_id
+
+            return {feedback_id(key) for key in self._skips.all()}
         with self._connect() as conn:
             return {r["item_id"] for r in conn.execute("SELECT item_id FROM deck_skipped")}
 
     def add_skipped(self, item_id: str) -> None:
         if self._skips:
-            self._skips.set(item_id, True)
+            from utils.labels import feedback_storage_key
+
+            self._skips.set(feedback_storage_key(self._skips, item_id), True)
             return
         with self._connect() as conn:
             conn.execute(
@@ -98,7 +102,9 @@ class DeckState:
 
     def remove_skipped(self, item_id: str) -> None:
         if self._skips:
-            self._skips.remove(item_id)
+            from utils.labels import feedback_storage_key
+
+            self._skips.remove(feedback_storage_key(self._skips, item_id))
             return
         with self._connect() as conn:
             conn.execute("DELETE FROM deck_skipped WHERE item_id=?", (item_id,))

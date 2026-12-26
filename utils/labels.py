@@ -13,6 +13,30 @@ from utils.scoring import LABEL_DELETE, LABEL_DISLIKE, LABEL_LIKE, LABLE_KEEP, L
 ALL_LABELS = (LABLE_KEEP, LABEL_LIKE, LABEL_DISLIKE, LABEL_DELETE, LABEL_REVIEW)
 
 
+def feedback_id(value):
+    """Expose old binary EF keys using the same GUID text as current library rows."""
+    if isinstance(value, bytes):
+        from utils.library import _guid_str
+
+        return _guid_str(value)
+    return value
+
+
+def feedback_storage_key(store, item_id):
+    """Keep using the original row when feedback predates GUID normalization."""
+    from uuid import UUID
+
+    if not isinstance(item_id, str) or len(item_id) != 36:
+        return item_id
+    try:
+        guid = UUID(item_id)
+    except ValueError:
+        return item_id
+    if str(guid) == item_id and store.get(item_id) is None and store.get(guid.bytes_le) is not None:
+        return guid.bytes_le
+    return item_id
+
+
 def _legacy_feedback(path, cfg=None, items=None):
     """Keep old feedback readable without importing it into the active namespace."""
     legacy = LabelStore(path).all()
@@ -104,7 +128,7 @@ class LabelStore:
         if label not in ALL_LABELS:
             raise ValueError(f"非法标签: {label}")
         if self._scoped:
-            self._scoped.set(item_id, {"label": label, "note": note})
+            self._scoped.set(feedback_storage_key(self._scoped, item_id), {"label": label, "note": note})
             return
         with self._connect() as conn:
             conn.execute(
@@ -118,7 +142,7 @@ class LabelStore:
 
     def get(self, item_id: str) -> Optional[str]:
         if self._scoped:
-            value = self._scoped.get(item_id)
+            value = self._scoped.get(feedback_storage_key(self._scoped, item_id))
             return value["label"] if value else None
         with self._connect() as conn:
             row = conn.execute(
@@ -128,9 +152,11 @@ class LabelStore:
 
     def all(self) -> dict[str, str]:
         if self._scoped:
-            return {key: value["label"] for key, value in self._scoped.all().items()}
-        with self._connect() as conn:
-            return {r["item_id"]: r["label"] for r in conn.execute("SELECT item_id,label FROM labels")}
+            rows = {key: value["label"] for key, value in self._scoped.all().items()}
+        else:
+            with self._connect() as conn:
+                rows = {r["item_id"]: r["label"] for r in conn.execute("SELECT item_id,label FROM labels")}
+        return {feedback_id(key): rows.get(feedback_id(key), value) for key, value in rows.items()}
 
     def count(self) -> int:
         if self._scoped:
@@ -140,7 +166,7 @@ class LabelStore:
 
     def remove(self, item_id: str) -> None:
         if self._scoped:
-            self._scoped.remove(item_id)
+            self._scoped.remove(feedback_storage_key(self._scoped, item_id))
             return
         with self._connect() as conn:
             conn.execute("DELETE FROM labels WHERE item_id=?", (item_id,))

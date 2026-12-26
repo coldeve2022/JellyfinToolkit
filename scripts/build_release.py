@@ -134,11 +134,43 @@ def assert_clean_package(package_root):
         raise ValueError('发布包含本地资料或开发入口，拒绝封包：' + ', '.join(found))
 
 
+def bundle_media_tools(directory, package):
+    """Optional offline build input. Include only the two named executables."""
+    if not directory:
+        return {}
+    src = Path(directory)
+    if not src.is_dir():
+        raise ValueError("媒体工具输入目录不存在")
+    dest = Path(package) / "bin"
+    dest.mkdir(exist_ok=False)
+    binaries = {}
+    for name in ("ffmpeg.exe", "ffprobe.exe"):
+        source = src / name
+        if not source.is_file() or source.is_symlink():
+            raise ValueError(f"缺少常规文件 {name}")
+        target = dest / name
+        shutil.copy2(source, target)
+        binaries[name] = _sha256(target)
+        if binaries[name] != _sha256(source):
+            raise OSError(f"媒体工具复制校验失败 {name}")
+        for option in ("-version", "-L"):
+            result = subprocess.run([str(target), option], check=True, capture_output=True,
+                                    timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            notice = result.stdout + result.stderr
+            if not notice or name[:-4].encode() not in notice.lower():
+                raise ValueError(f"无法确认工具身份 {name}")
+            (dest / (name + option + ".txt")).write_bytes(notice)
+    return binaries
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="构建发布包")
     parser.add_argument("--skip-tests", action="store_true")
     parser.add_argument("--verification", default="", help="已通过且匹配当前源码的完整验证记录")
     parser.add_argument("--no-zip", action="store_true")
+    parser.add_argument("--media-tools", help="可选，包含本机已核对的 ffmpeg.exe 和 ffprobe.exe 的目录")
+    parser.add_argument("--side-by-side", action="store_true",
+                        help="输出到全新 dist/v版本 目录，保留本机体验版和便携资料库")
     parser.add_argument(
         "--keep-build", action="store_true", help="保留 build/ 中间产物（默认保留，便于排查）"
     )
@@ -182,8 +214,15 @@ def main() -> int:
     # 3) 打包
     dist = ROOT / "dist"
     build = ROOT / "build" / "pyinstaller"
-    for target in (dist / APP_NAME, build):
-        shutil.rmtree(target, ignore_errors=True)
+    if args.side_by_side:
+        dist /= f"v{__version__}"
+        build = ROOT / "build" / f"pyinstaller-v{__version__}"
+        if dist.exists() or build.exists():
+            print("[失败] 此版本的独立目录已存在，未替换任何已有程序或数据。")
+            return 1
+    else:
+        for target in (dist / APP_NAME, build):
+            shutil.rmtree(target, ignore_errors=True)
     if (
         _run(
             [
@@ -233,6 +272,7 @@ def main() -> int:
     ):
         print("[失败] exe 固定版本元组与声明版本不一致")
         return 1
+    binaries = bundle_media_tools(args.media_tools, exe.parent)
     if _run([sys.executable, "tools/dev/smoke_exe.py", "--exe", str(exe)]) != 0:
         return 1
     try:
@@ -250,6 +290,7 @@ def main() -> int:
                 "source_digest": verification["source_digest"],
                 "verification": verification,
                 "exe_sha256": _sha256(exe),
+                "media_tools_sha256": binaries,
             },
             ensure_ascii=False,
             indent=2,
@@ -267,7 +308,7 @@ def main() -> int:
     print(f"\n目录大小: {size_mb / 1024 / 1024:.1f} MB")
 
     if not args.no_zip:
-        zip_path = ROOT / "dist" / f"{args.name}.zip"
+        zip_path = dist / f"{args.name}.zip"
         zip_path.unlink(missing_ok=True)
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             for file in sorted((dist / APP_NAME).rglob("*")):
@@ -282,7 +323,7 @@ def main() -> int:
 
     exe_sha = _sha256(exe)
     print(f"\nSHA256 (exe): {exe_sha}")
-    (ROOT / "dist" / f"{APP_NAME}.exe.sha256").write_text(
+    (dist / f"{APP_NAME}.exe.sha256").write_text(
         f"{exe_sha}  {exe.name}\n", encoding="utf-8"
     )
 

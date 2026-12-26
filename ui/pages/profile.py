@@ -21,12 +21,11 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QFrame,
     QMessageBox,
-    QGroupBox,
+    QComboBox,
     QTableWidget,
     QTableWidgetItem,
     QHeaderView,
     QAbstractItemView,
-    QTabWidget,
     QFileDialog,
     QTextEdit,
     QScrollArea,
@@ -36,8 +35,10 @@ from config import DATA_DIR, ToolkitConfig
 from ui import theme
 from ui.widgets import LogPanel, HBarChart, make_number_item
 from ui.table_tools import TableSearch
+from ui.workflow import ActionBar, PageHeader
+from ui.disclosure import Disclosure
 from utils import profile as profile_mod
-from ui.services import analysis_worker, accept_snapshot
+from ui.services import analysis_worker, finish_analysis, continue_analysis, send_library, invalidate_scores
 from workers.scorer import AnalyzeWorker
 from workers.ai import AIReportWorker, AITasteWorker
 from utils.labels import LabelStore
@@ -64,91 +65,105 @@ class ProfilePage(QWidget):
     def _setup_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 20, 20, 20)
-        root.setSpacing(14)
+        root.setSpacing(10)
 
-        title = QLabel("喜好画像")
-        title.setProperty("cssClass", "page-title")
-        root.addWidget(title)
+        root.addWidget(PageHeader("喜好画像"))
 
-        hint = QLabel(
-            "基于你已看过/收藏的作品，可视化你的真实口味，并给出画像驱动的未看推荐。\n"
-            "画像随「快速打标」的人工反馈自动更新——你标得越多，画像越准。\n"
-            "【画像强度】= 该特征在你已看/收藏作品里累计的行为权重（收藏=2、看完=1、有进度=0.6、播放过=0.3），"
-            "只统计真正看过的作品，去掉凑数项。"
-        )
-        hint.setProperty("cssClass", "subtitle")
-        root.addWidget(hint)
         self.count_explanation = QLabel(
-            "画像只使用主视频，按唯一文件合并行为与人工反馈；附属内容不作为喜好样本。"
+            "根据收藏、观看和人工反馈查看偏好与未看推荐。"
+        )
+        self.count_explanation.setToolTip(
+            "只统计主视频，同一路径计一次。仅保留不计为喜欢。画像强度按收藏、看完和播放进度加权。"
         )
         self.count_explanation.setWordWrap(True)
         self.count_explanation.setProperty("cssClass", "text-muted")
         root.addWidget(self.count_explanation)
 
-        act = QHBoxLayout()
-        self.btn_analyze = QPushButton("🚀 生成我的喜好画像")
+        self.btn_analyze = QPushButton("生成喜好画像")
         self.btn_analyze.setProperty("cssClass", "accent")
         self.btn_analyze.clicked.connect(self._start)
-        act.addWidget(self.btn_analyze)
-        self.btn_export = QPushButton("💾 导出 CSV 报表")
+        self.btn_export = QPushButton("导出 CSV 报表")
         self.btn_export.setEnabled(False)
         self.btn_export.clicked.connect(self._export)
-        act.addWidget(self.btn_export)
-        self.btn_ai = QPushButton("🤖 AI 深度分析")
+        self.btn_ai = QPushButton("AI 深度分析")
         self.btn_ai.setEnabled(False)
         self.btn_ai.clicked.connect(self._ai_report)
-        act.addWidget(self.btn_ai)
-        self.btn_ai_taste = QPushButton("🧠 AI 参与分类")
+        self.btn_ai_taste = QPushButton("AI 参与分类")
         self.btn_ai_taste.setEnabled(False)
         self.btn_ai_taste.setToolTip(
             "让 AI 提炼喜欢/不喜欢的标签画像并写回评分规则，影响之后的分类（需在设置启用 AI）。"
         )
         self.btn_ai_taste.clicked.connect(self._ai_classify)
-        act.addWidget(self.btn_ai_taste)
         self.btn_ai_clear = QPushButton("清除 AI 画像")
         self.btn_ai_clear.setEnabled(False)
         self.btn_ai_clear.setToolTip("清除 AI 提炼的标签画像，评分恢复为纯规则（回滚）。")
         self.btn_ai_clear.clicked.connect(self._ai_clear)
-        act.addWidget(self.btn_ai_clear)
-        act.addStretch()
         self.progress = QProgressBar()
-        self.progress.setFixedWidth(240)
         self.progress.setValue(0)
-        act.addWidget(self.progress)
-        root.addLayout(act)
+
+        self.guide = self._panel("准备喜好样本")
+        description = QLabel(
+            "已有收藏或观看记录？选好库范围后，点击「生成喜好画像」。\n"
+            "新媒体库还没有记录时，可先在「快速打标」中标记喜欢的作品。"
+        )
+        description.setWordWrap(True)
+        self.guide.layout().addWidget(description)
+        self.review_button = QPushButton("前往快速打标")
+        self.review_button.clicked.connect(self._open_review)
+        root.addWidget(self.guide)
 
         # 指标卡
         self.metric_row = QGridLayout()
         root.addLayout(self.metric_row)
 
         # 无码偏好大条
-        self.unc_card = self._panel("无码偏好占比（你喜欢的作品里无码占多少）")
+        self.unc_card = self._panel("无码偏好占比")
         self.unc_chart = HBarChart()
         self.unc_card.layout().insertWidget(1, self.unc_chart)
-        root.addWidget(self.unc_card)
-
-        # 上半：Top 演员 / Top 标签 条形图（厂商压缩进 Tabs，标签比厂商更有参考价值）
-        mid = QVBoxLayout()
-        self.actor_card = self._panel("Top 演员")
+        overview = QScrollArea()
+        overview.setWidgetResizable(True)
+        overview.setFrameShape(QFrame.NoFrame)
+        details = QWidget()
+        mid = QVBoxLayout(details)
+        mid.setContentsMargins(0, 4, 4, 0)
+        self.actor_card = self._panel("常看演员")
         self.actor_chart = HBarChart()
         self.actor_card.layout().insertWidget(1, self.actor_chart)
-        self.tag_card = self._panel("Top 标签")
+        self.tag_card = self._panel("常见标签")
         self.tag_chart = HBarChart()
         self.tag_card.layout().insertWidget(1, self.tag_chart)
-        mid.addWidget(self.actor_card, 3)
-        mid.addWidget(self.tag_card, 2)
-        root.addLayout(mid)
+        overview.setWidget(details)
 
         # Tabs：类型/厂商条形 + 表格类
-        tabs = QTabWidget()
-        self.genre_panel = self._panel("Top 类型 / 题材")
+        from ui.glass import GlassTabWidget
+        tabs = self.tabs = GlassTabWidget()
+        summary = QWidget()
+        panel = QVBoxLayout(summary)
+        panel.setContentsMargins(0, 6, 0, 0)
+        self.chart_choice = QComboBox()
+        self.chart_choice.setAccessibleName("偏好图表")
+        self.chart_choice.addItems(["全部偏好", "演员", "标签", "类型", "厂商", "无码占比"])
+        panel.addWidget(self.chart_choice, 0, Qt.AlignLeft)
+        panel.addWidget(overview, 1)
+        tabs.addTab(summary, "偏好图表")
+        tabs.setMinimumHeight(245)
+        self.genre_panel = self._panel("常看类型")
         self.genre_chart = HBarChart()
         self.genre_panel.layout().insertWidget(1, self.genre_chart)
-        tabs.addTab(self.genre_panel, "Top 类型")
-        self.studio_panel = self._panel("Top 厂商")
+        self.studio_panel = self._panel("常看厂商")
         self.studio_chart = HBarChart()
         self.studio_panel.layout().insertWidget(1, self.studio_chart)
-        tabs.addTab(self.studio_panel, "Top 厂商")
+        charts = (self.actor_card, self.tag_card, self.genre_panel, self.studio_panel, self.unc_card)
+        for chart in charts:
+            mid.addWidget(chart)
+        mid.addStretch()
+
+        def choose_chart(index):
+            for number, chart in enumerate(charts, 1):
+                chart.setVisible(not index or index == number)
+            overview.verticalScrollBar().setValue(0)
+
+        self.chart_choice.currentIndexChanged.connect(choose_chart)
         self.tab_tags = self._make_table(
             ["标签", "画像强度", "收藏", "看过"],
             tooltips=[
@@ -166,7 +181,7 @@ class ProfilePage(QWidget):
         rt_lay = QVBoxLayout(self.rec_tab)
         rt_lay.setContentsMargins(0, 0, 0, 0)
         tool3 = QHBoxLayout()
-        self.btn_rec_shuffle = QPushButton("🎲 随机换一批")
+        self.btn_rec_shuffle = QPushButton("随机换一批")
         self.btn_rec_shuffle.setToolTip(
             "从全部高匹配未看候选中按命中加权随机重抽 20 部，供探索（不重复覆盖同一批）。"
         )
@@ -186,28 +201,61 @@ class ProfilePage(QWidget):
         self.btn_rec_shuffle.setEnabled(False)
 
         for name, t in [
-            ("Top 标签", self.tab_tags),
+            ("标签明细", self.tab_tags),
             ("年份偏好", self.tab_years),
             ("不喜欢特征", self.tab_neg),
         ]:
             tabs.addTab(t, name)
-        tabs.addTab(self.rec_tab, "为你推荐(未看 Top20)")
+        tabs.addTab(self.rec_tab, "未看推荐")
         self.ai_report = QTextEdit()
         self.ai_report.setReadOnly(True)
-        tabs.addTab(self.ai_report, "AI 深度分析报告")
+        tabs.addTab(self.ai_report, "AI 报告")
+        tabs.setTabVisible(tabs.indexOf(self.ai_report), False)
+        self.ai_report.textChanged.connect(
+            lambda: tabs.setTabVisible(tabs.indexOf(self.ai_report), not self.ai_report.document().isEmpty())
+        )
         tabs.setDocumentMode(True)
         self.table_search = TableSearch([self.tab_tags, self.tab_years, self.tab_neg])
+        tabs.currentChanged.connect(self._update_search)
         root.addWidget(self.table_search)
         root.addWidget(tabs, 1)
 
-        g = QGroupBox("日志")
-        gl = QVBoxLayout(g)
         self.log = LogPanel()
-        self.log.setMaximumHeight(100)
-        gl.addWidget(self.log)
-        root.addWidget(g)
+        self.logs = Disclosure("分析日志", self.log)
+        self.logs.hide()
+        self.log.textChanged.connect(lambda: self.logs.setVisible(not self.log.document().isEmpty()))
+        root.addWidget(self.logs)
+        root.addStretch(0)
+        self._action_footer = ActionBar(
+            self.btn_analyze, secondary=(self.btn_export, self.review_button), progress=self.progress,
+            more=(self.btn_ai, self.btn_ai_taste, None, self.btn_ai_clear),
+        )
+        root.addWidget(self._action_footer)
 
         self._empty()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.review_button.setVisible(callable(getattr(self.window(), "goto_label", None)))
+
+    def _open_review(self):
+        if self.profile and callable(getattr(self.window(), "continue_library", None)):
+            send_library(self, "快速打标")
+        elif callable(getattr(self.window(), "goto_label", None)):
+            self.window().goto_label("快速打标")
+
+    def continue_from_library(self, payload):
+        return continue_analysis(self, payload, self._on_done)
+
+    def _update_search(self, *_):
+        current = self.tabs.currentWidget()
+        if current not in (self.tab_tags, self.tab_years, self.tab_neg):
+            self.table_search.hide()
+            return
+        self.table_search.tables = [current]
+        self.table_search.input.setPlaceholderText("搜索当前明细")
+        self.table_search.apply()
+        self.table_search.show()
 
     def _panel(self, title: str) -> QFrame:
         f = QFrame()
@@ -262,14 +310,14 @@ class ProfilePage(QWidget):
         self.analyzer.log.connect(self.log.log)
         self.analyzer.progress.connect(self.progress.setValue)
         self.analyzer.finished.connect(self._on_done)
-        start_task(self, self.analyzer)
+        if not start_task(self, self.analyzer):
+            self.btn_analyze.setEnabled(True)
+            self.btn_export.setEnabled(bool(self.profile))
 
     def _on_done(self, data: dict) -> None:
-        accept_snapshot(self, data)
         self.btn_analyze.setEnabled(True)
-        self.progress.setValue(100 if "items" in data else 0)
-        if "error" in data:
-            QMessageBox.warning(self, "错误", str(data["error"]))
+        if not finish_analysis(self, data, "items", "results"):
+            self.btn_export.setEnabled(bool(self.profile))
             return
         self.items = data["items"]
         from utils.labels import LabelStore
@@ -315,6 +363,7 @@ class ProfilePage(QWidget):
             return
         self.btn_ai_taste.setEnabled(False)
         self.ai_report.setPlainText("正在让 AI 提炼喜欢/不喜欢标签画像…")
+        self.tabs.setCurrentWidget(self.ai_report)
         self._taste_worker = AITasteWorker(
             self.profile,
             DATA_DIR / "smart.db",
@@ -331,13 +380,19 @@ class ProfilePage(QWidget):
         self._taste_worker.result.connect(self.ai_report.setPlainText)
         self._taste_worker.log.connect(self.log.log)
         self._taste_worker.finished.connect(self._on_ai_taste_done)
-        start_task(self, self._taste_worker)
+        if not start_task(self, self._taste_worker):
+            self._on_ai_taste_done({"error": "任务未启动。"})
 
     def _on_ai_taste_done(self, data: dict) -> None:
         self.btn_ai_taste.setEnabled(True)
+        if data.get("cancelled"):
+            self.ai_report.setPlainText("偏好提炼已取消，旧画像保留。")
+            return
         if data.get("error"):
+            self.ai_report.setPlainText("偏好提炼失败：" + str(data["error"]))
             self.log.log_error(f"AI 参与分类失败: {data['error']}")
             return
+        invalidate_scores()
         self._refresh_ai_clear()
         self.log.log_success(
             f"AI 画像已写入评分规则：喜欢 {data.get('liked', 0)} 项 / 不喜欢 {data.get('disliked', 0)} 项。"
@@ -371,13 +426,22 @@ class ProfilePage(QWidget):
             return
         self.btn_ai.setEnabled(False)
         self.ai_report.setPlainText("正在请求本地 LLM 分析画像…")
+        self.tabs.setCurrentWidget(self.ai_report)
         self._ai_worker = AIReportWorker(
             self.profile, self.cfg.ai_base_url, self.cfg.ai_key, self.cfg.ai_model
         )
         self._ai_worker.result.connect(self.ai_report.setPlainText)
         self._ai_worker.log.connect(self.log.log)
-        self._ai_worker.finished.connect(lambda _: self.btn_ai.setEnabled(True))
-        start_task(self, self._ai_worker)
+        self._ai_worker.finished.connect(self._on_ai_report_done)
+        if not start_task(self, self._ai_worker):
+            self._on_ai_report_done({"error": "任务未启动。"})
+
+    def _on_ai_report_done(self, data):
+        self.btn_ai.setEnabled(True)
+        if data.get("cancelled"):
+            self.ai_report.setPlainText("报告生成已取消。")
+        elif data.get("error"):
+            self.ai_report.setPlainText("报告生成失败：" + str(data["error"]))
 
     # ── 渲染 ──
     def _clear_metric_row(self) -> None:
@@ -388,6 +452,9 @@ class ProfilePage(QWidget):
                 it.widget().deleteLater()
 
     def _empty(self) -> None:
+        self.review_button.setText("前往快速打标")
+        self.btn_analyze.setText("生成喜好画像")
+        self.guide.show()
         self._clear_metric_row()
         self.unc_chart.clear()
         self.actor_chart.clear()
@@ -403,21 +470,26 @@ class ProfilePage(QWidget):
                 it.widget().deleteLater()
         self._rec_pool = []
         self.btn_rec_shuffle.setEnabled(False)
-        hint = QLabel("画像还没生成。点击上方「🚀 生成我的喜好画像」查看你的口味。")
-        hint.setProperty("cssClass", "text-muted")
-        self.metric_row.addWidget(hint)
+        self.tabs.setCurrentIndex(0)
+        self.tabs.hide()
+        self.table_search.hide()
+        self.progress.setValue(0)
 
     def _render_profile(self) -> None:
+        self.review_button.setText("使用结果打标")
+        self.btn_analyze.setText("重新分析")
         p = self.profile
+        self.guide.setVisible(not bool(p["n_pos"]))
+        self.tabs.show()
+        self._update_search()
         files = p.get("physical_videos", p.get("total", 0))
         entries = p.get("library_entries", files)
         self.count_explanation.setText(
-            f"库条目 {entries} · 唯一视频路径 {files} · 喜好正样本 {p['n_pos']}。\n"
-            "正样本包括观看/收藏行为或明确标记喜欢的主视频；同一视频路径的别名合并计一次，"
-            "仅标记保留不代表喜欢。"
+            f"库条目 {entries} · 唯一视频路径 {files} · 喜好正样本 {p['n_pos']}"
+            + ("。当前没有可用样本，可先在快速打标中标记喜欢。" if not p["n_pos"] else "")
         )
         self._rec_pool = p.get("rec_candidates") or []
-        self.btn_rec_shuffle.setEnabled(bool(self._rec_pool))
+        self.btn_rec_shuffle.setEnabled(len(self._rec_pool) > 1)
         self._clear_metric_row()
         for index, (label, val) in enumerate(
             [
@@ -441,7 +513,7 @@ class ProfilePage(QWidget):
             t.setAlignment(Qt.AlignCenter)
             lay.addWidget(v)
             lay.addWidget(t)
-            self.metric_row.addWidget(card, index // 3, index % 3)
+            self.metric_row.addWidget(card, 0, index)
 
         # 无码偏好（按 100% 归一）
         self.unc_chart.clear()
@@ -502,7 +574,7 @@ class ProfilePage(QWidget):
                 it.widget().hide()
                 it.widget().deleteLater()
         if not rows:
-            lbl = QLabel("暂无可推荐的未看作品（先生成喜好画像）。")
+            lbl = QLabel("暂无符合当前喜好画像的未看作品。")
             lbl.setProperty("cssClass", "text-muted")
             self.recs_lay.addWidget(lbl)
             return
@@ -606,6 +678,7 @@ class ProfilePage(QWidget):
         if self.profile:
             self.profile = {}
             self._fingerprint = ""
+            self.count_explanation.setText("人工反馈已更新，请重新生成喜好画像。")
             self._empty()
             self.ai_report.clear()
             self.btn_ai.setEnabled(False)

@@ -198,7 +198,7 @@ def seed(out: Path, count: int) -> Path:
         "jellyfin_db_path": str(db_path),
         "jellyfin_user_id": "00000000000000000000000000000001",
         "jellyfin_data_dir": str(out / "data"),
-        "theme": "dark",
+        "theme": "light",
         "merge_backup_root": "",
         "exclude_path_keywords": [],
         "onboarding_done": True,

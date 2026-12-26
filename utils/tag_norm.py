@@ -101,6 +101,7 @@ NON_CONTENT_TAGS = {
     "复刻版", "单体作品", "故事集", "男性形象影片", "写真偶像", "16小时+",
     "4小时+", "ベスト・総集編", "ドキュメンタリー", "イメージビデオ",
 }
+_NON_CONTENT_KEYS = frozenset(norm_key(tag) for tag in NON_CONTENT_TAGS)
 
 # 明确的内容口味标签：在展示 Top 标签时优先排前。
 PRIORITY_TAGS = {
@@ -119,8 +120,7 @@ def is_non_content_tag(name: str) -> bool:
         return False
     if t in NON_CONTENT_TAGS:
         return True
-    n = norm_key(t)
-    return n in {norm_key(x) for x in NON_CONTENT_TAGS}
+    return norm_key(t) in _NON_CONTENT_KEYS
 
 
 def filter_content_tags(values) -> list[str]:

@@ -36,7 +36,7 @@ def file_identity(path, should_stop=None):
 
 def config_identity(cfg):
     payload = asdict(cfg)
-    for key in ("jellyfin_api_key", "ai_key", "theme", "onboarding_done"):
+    for key in ("jellyfin_api_key", "ai_key", "theme", "reduce_motion", "onboarding_done"):
         payload.pop(key, None)
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()

@@ -22,6 +22,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
+from utils.proc import creation_flags
+
 __all__ = ["SampledFrame", "FrameSampler", "SamplingError"]
 
 
@@ -45,8 +47,11 @@ def _never_stop() -> bool:
 def _ffmpeg_version(ffmpeg: str) -> tuple[int, int]:
     """ffmpeg 的主次版本。读不到就当 (0, 0)，按老版本处理。"""
     try:
-        done = subprocess.run([ffmpeg, "-version"], capture_output=True, timeout=20)
+        done = subprocess.run([ffmpeg, "-version"], capture_output=True, timeout=20,
+                              stdin=subprocess.DEVNULL, creationflags=creation_flags())
     except (OSError, subprocess.SubprocessError):
+        return (0, 0)
+    if done.returncode != 0:
         return (0, 0)
     text = (done.stdout or b"").decode("utf-8", "replace")
     match = re.search(r"ffmpeg version (\d+)\.(\d+)", text)

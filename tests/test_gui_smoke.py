@@ -191,9 +191,10 @@ def test_censorship_page_classifies(qapp, cfg, tmp_path, qtbot):
 
 
 # ── 3. 字幕缺失检测页（含断点续传） ─────────────────────────
-def test_subtitle_page_scan_and_resume(qapp, cfg, tmp_path):
+def test_subtitle_page_scan_and_resume(qapp, qtbot, cfg, tmp_path):
     from config import DATA_DIR
     from ui.pages.subtitle import SubtitlePage
+    from ui.services import busy
 
     page = SubtitlePage(cfg)
     page._clear_all()          # 清掉可能存在的历史状态，保证从干净状态开始
@@ -211,12 +212,17 @@ def test_subtitle_page_scan_and_resume(qapp, cfg, tmp_path):
 
     page._start_scan()
     assert _wait_worker(page._worker)
+    qtbot.waitUntil(lambda: not busy(page))
     assert page.result_list.count() == 1, "只有 Movie.mp4 缺字幕"
     assert page.result_list.item(0).data(256) == str(movie)
 
     # 断点续传：再扫一次不应重复入列
+    previous_worker = page._worker
     page._start_scan()
+    assert page._worker is not previous_worker
     assert _wait_worker(page._worker)
+    qtbot.waitUntil(lambda: not busy(page))
+    assert page.result_list.count() == 1
 
     page._save_state()
     assert (Path(DATA_DIR) / "subtitle_state.json").exists(), "状态必须落在数据目录"
@@ -275,8 +281,11 @@ def test_repair_page_state_transitions(qapp, qtbot, cfg, tmp_path):
 
     page = RepairPage(cfg)
     assert page.cb_repair.isChecked() and page.cb_transcode.isChecked()
-    # 「自动」+ 8 个编码器选项；编码器缺省是自动（不再写死 nvenc）
-    assert page.combo_codec.count() == 9
+    from utils.tools import ENCODER_CANDIDATES, HWACCEL_CANDIDATES
+    # Keep the full tested candidate lists in sync with settings and probing.
+    for combo, choices in ((page.combo_codec, ENCODER_CANDIDATES),
+                           (page.combo_hw, HWACCEL_CANDIDATES)):
+        assert [combo.itemData(i) for i in range(combo.count())] == ["", *choices]
     assert page.combo_codec.itemData(0) == "", "第一项必须是「自动」"
     assert not page.btn_start.isEnabled()
     assert hasattr(page, "summary_label")
@@ -430,11 +439,11 @@ def test_settings_page_and_theme_roundtrip(qapp, cfg):
     assert page.combo_theme.count() == 2
 
     theme_mod.set_current("light")
-    assert theme_mod.theme()["bg_dark"] == "#FFFFFF"
+    assert theme_mod.theme()["bg_dark"] == "#F0F5FC"
     theme_mod.set_current("dark")
-    assert theme_mod.theme()["bg_dark"] == "#161B22"
+    assert theme_mod.theme()["bg_dark"] == "#101B2C"
     theme_mod.set_current("不存在的主题")
-    assert theme_mod.get_theme_name() == "dark", "非法主题应回退 dark"
+    assert theme_mod.get_theme_name() == "light", "非法主题应回退浅色"
     theme_mod.set_current(cfg.theme)
 
 

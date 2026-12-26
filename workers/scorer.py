@@ -5,6 +5,7 @@ from PySide6.QtCore import QThread, Signal
 from utils import library_source
 from utils.scoring_service import score_snapshot
 from config import ToolkitConfig
+from workers.library_snapshot import copy_catalog, deliver_catalog
 
 
 def __getattr__(name):
@@ -44,7 +45,7 @@ class AnalyzeWorker(QThread):
                 raise library_source.CollectionCancelled("分析已取消；部分结果不参与分类")
             for warning in result["warnings"]:
                 self.log.emit(warning)
-            self.finished.emit(result)
+            deliver_catalog(self, result)
         except library_source.CollectionCancelled as exc:
             self.finished.emit({"error": str(exc), "cancelled": True, "status": "cancelled"})
         except Exception as exc:
@@ -53,10 +54,11 @@ class AnalyzeWorker(QThread):
 
 class RerankWorker(QThread):
     finished = Signal(dict)
+    private_inputs = ("items", "labels", "source")
 
     def __init__(self, items, labels, th_keep=None, th_delete=None, parent=None, source=None):
         super().__init__(parent)
-        self.items, self.labels = deepcopy(items), dict(labels)
+        self.items, self.labels = copy_catalog(items), dict(labels)
         self.source = deepcopy(source) if source is not None else None
         self.th_keep, self.th_delete = th_keep, th_delete
         self._stopped = False
@@ -73,8 +75,10 @@ class RerankWorker(QThread):
             result = score_snapshot(self.items, cfg, self.labels, th_keep=self.th_keep, th_delete=self.th_delete)
             if self._stopped:
                 raise library_source.CollectionCancelled("重排已取消")
-            self.finished.emit(result)
+            deliver_catalog(self, result)
         except library_source.CollectionCancelled as exc:
             self.finished.emit({"error": str(exc), "cancelled": True, "status": "cancelled"})
         except Exception as exc:
             self.finished.emit({"error": str(exc), "status": "failed"})
+        finally:
+            self.items = None

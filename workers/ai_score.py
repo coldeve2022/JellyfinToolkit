@@ -41,7 +41,7 @@ class AIScoreWorker(QThread):
 
     def run(self) -> None:
         if not self.candidates:
-            self.finished.emit({"scored": 0, "error": None})
+            self.finished.emit({"scored": 0, "error": "无待评分项目", "status": "failed"})
             return
         try:
             store = AIScoreStore(self.store_path, context=self.context, fingerprint=self.fingerprint)
@@ -66,17 +66,21 @@ class AIScoreWorker(QThread):
                                  [{"role": "user", "content": prompt}], timeout=180)
             except Exception as e:  # noqa: BLE001
                 self.log.emit(f"❌ AI 打分失败(本次跳过，评分退回纯规则): {e}")
-                self.finished.emit({"scored": total, "error": str(e)})
+                self.finished.emit({"scored": total, "error": str(e), "status": "failed"})
                 return
             if self._stopped:
                 self.finished.emit({"scored": total, "error": None, "cancelled": True, "status": "cancelled"})
                 return
             parsed = parse_score_json(text)
-            if not any(i in parsed for i in range(1, len(batch) + 1)):
+            valid = sum(i in parsed for i in range(1, len(batch) + 1))
+            if not valid:
                 self.finished.emit({"scored": total, "error": "AI没有返回本批次有效评分；旧缓存已保留", "status": "failed"})
                 return
             try:
                 for i, cand in enumerate(batch, 1):
+                    if self._stopped:
+                        self.finished.emit({"scored": total, "error": None, "cancelled": True, "status": "cancelled"})
+                        return
                     v = parsed.get(i)
                     if v:
                         store.save(cand["item_id"], v["score"], v.get("note", ""))
@@ -84,5 +88,11 @@ class AIScoreWorker(QThread):
             except Exception as exc:
                 self.finished.emit({"scored": total, "error": str(exc), "status": "failed"})
                 return
-            self.log.emit(f"🤖 AI 打分完成一批：{len(batch)} 条，有效 {len([k for k in parsed])} 条")
+            self.log.emit(f"AI 本批打分：{len(batch)} 条，有效 {valid} 条")
+            if valid != len(batch):
+                self.finished.emit({
+                    "scored": total, "status": "failed",
+                    "error": f"AI 仅返回本批 {valid}/{len(batch)} 条有效评分，缺失项沿用原缓存。"
+                })
+                return
         self.finished.emit({"scored": total, "error": None, "status": "succeeded"})

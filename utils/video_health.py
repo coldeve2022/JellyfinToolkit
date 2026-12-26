@@ -73,7 +73,8 @@ def analyze_video(file_path: str | Path, ffprobe: Optional[str] = None) -> dict[
     Returns:
         dict: 包含 is_corrupted / is_compatible / video_codec / audio_codec /
               duration / width / height / file_size / error 等字段。
-              任何异常都不会抛出，而是以 is_corrupted=True 返回。
+              工具、文件访问及探测异常会标记 probe_failed。此时不应根据
+              is_corrupted 或 is_compatible 推断媒体质量或执行修复。
     """
     fp = Path(file_path)
     if ffprobe is None:
@@ -81,6 +82,7 @@ def analyze_video(file_path: str | Path, ffprobe: Optional[str] = None) -> dict[
 
         ffprobe = resolve_tool("ffprobe")
     info: dict[str, Any] = {
+        "probe_failed": False,
         "is_corrupted": False,
         "is_compatible": True,
         "duration": 0.0,
@@ -93,6 +95,7 @@ def analyze_video(file_path: str | Path, ffprobe: Optional[str] = None) -> dict[
     }
 
     if not ffprobe:
+        info["probe_failed"] = True
         info["is_corrupted"] = True
         info["error"] = "未找到 ffprobe，请安装 FFmpeg 并加入 PATH"
         return info
@@ -125,6 +128,9 @@ def analyze_video(file_path: str | Path, ffprobe: Optional[str] = None) -> dict[
         if r.returncode != 0:
             info["is_corrupted"] = True
             info["error"] = (r.stderr or "").strip()[:200]
+            info["probe_failed"] = any(reason in info["error"].lower() for reason in (
+                "permission denied", "no such file", "access is denied", "input/output error"
+            ))
             return info
 
         # 第二步：详细流分析
@@ -148,12 +154,14 @@ def analyze_video(file_path: str | Path, ffprobe: Optional[str] = None) -> dict[
             timeout=120,
         )
         if r.returncode != 0:
+            info["probe_failed"] = True
             info["is_corrupted"] = True
             info["error"] = (r.stderr or "").strip()[:200]
             return info
 
         # stdout 为空(极端情况，如权限/管道问题) → 当"无法解析"处理，不误判为损坏
         if not r.stdout or not r.stdout.strip():
+            info["probe_failed"] = True
             info["is_corrupted"] = True
             info["error"] = "ffprobe 无输出（文件可能被占用或读取失败）"
             return info
@@ -168,12 +176,19 @@ def analyze_video(file_path: str | Path, ffprobe: Optional[str] = None) -> dict[
             info["video_codec"] = vc
             info["audio_codec"] = ac
             info["is_corrupted"] = False
-            info["is_compatible"] = fp.suffix.lower() == ".mp4" and (vc in ("", *_COMPAT_VIDEO))
+            info["probe_failed"] = not vc
+            info["is_compatible"] = (
+                fp.suffix.lower() == ".mp4" and vc in _COMPAT_VIDEO
+                and (not ac or ac in _COMPAT_AUDIO)
+            )
             return info
         for stream in data.get("streams", []):
             ct = stream.get("codec_type", "")
             cn = stream.get("codec_name", "").lower()
-            if ct == "video":
+            if (ct == "video" and not (stream.get("disposition") or {}).get("attached_pic")
+                    and not info["video_codec"]):
+                # A JPEG cover can follow the actual picture stream or be the
+                # only visual stream of an audio file. Neither is a movie.
                 info["video_codec"] = cn
                 info["width"] = stream.get("width", 0)
                 info["height"] = stream.get("height", 0)
@@ -189,14 +204,19 @@ def analyze_video(file_path: str | Path, ffprobe: Optional[str] = None) -> dict[
         # Jellyfin 兼容性判断：必须是 MP4 容器 + 兼容编解码器
         vc = info["video_codec"]
         ac = info["audio_codec"]
-        video_ok = (not vc) or vc in _COMPAT_VIDEO
+        if not vc:
+            info["probe_failed"] = True
+            info["error"] = "未识别到视频编码，无法判断兼容性"
+        video_ok = vc in _COMPAT_VIDEO
         audio_ok = (not ac) or ac in _COMPAT_AUDIO
         info["is_compatible"] = fp.suffix.lower() == ".mp4" and video_ok and audio_ok
 
     except subprocess.TimeoutExpired:
+        info["probe_failed"] = True
         info["is_corrupted"] = True
         info["error"] = "分析超时（文件可能损坏或过大）"
     except Exception as e:  # noqa: BLE001 — 分析失败不应中断流程
+        info["probe_failed"] = True
         info["is_corrupted"] = True
         info["error"] = str(e)[:200]
 

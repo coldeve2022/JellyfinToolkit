@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from ui.services import busy, start_task, stop_page
+from ui.services import busy, events, start_task, stop_page
 
 import os
 from pathlib import Path
 import copy
 from ui.services import CallWorker
+from ui.workflow import ActionBar, PageHeader
+from ui.video_preflight import preview_timer
 
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
@@ -23,8 +25,8 @@ from PySide6.QtWidgets import (
 
 from ui.widgets import (
     LogPanel,
-    InfoCard,
     FileInputActions,
+    ScrollableListDialog,
     accept_url_drag,
     receive_url_drop,
     report_input_error,
@@ -73,7 +75,9 @@ class NFOPage(QWidget):
         self.cfg = cfg
         self._dir: str | None = None
         self._worker: NFOWorker | None = None
+        self._preview_worker = None
         self._plan = None
+        self._preview_timer = preview_timer(self, lambda: self._preview(automatic=True))
         self.setAcceptDrops(True)
         self._setup_ui()
 
@@ -82,17 +86,7 @@ class NFOPage(QWidget):
         layout.setContentsMargins(20, 20, 20, 20)
         layout.setSpacing(12)
 
-        title = QLabel("NFO 关联修复")
-        title.setProperty("cssClass", "page-title")
-        layout.addWidget(title)
-
-        hint = InfoCard(
-            "在 .ts 转码为 .mp4 后，关联的 NFO 文件、封面图片仍指向旧文件名。\n"
-            "本工具会自动：① 重命名关联文件 (.ts.nfo → .mp4.nfo)\n"
-            "② 修正 NFO 文件内部的 .ts 引用为 .mp4\n"
-            "拖入媒体库根目录，或点击下方按钮选择目录。"
-        )
-        layout.addWidget(hint)
+        layout.addWidget(PageHeader("NFO 关联修复", "为 .ts 转码后的 .mp4 更新引用及关联文件名。确认后才修改，并保留备份。"))
 
         dir_row = QHBoxLayout()
         self.dir_label = QLabel("未选择目录")
@@ -104,60 +98,121 @@ class NFOPage(QWidget):
 
         self.progress = QProgressBar()
         self.progress.setValue(0)
-        layout.addWidget(self.progress)
-
-        layout.addWidget(QLabel("处理日志:"))
+        layout.addWidget(QLabel("修复计划与日志"))
         self.log_panel = LogPanel()
-        layout.addWidget(self.log_panel)
+        self.log_panel.setPlaceholderText("添加转码后的文件夹。小目录自动预览，含子目录时可手动扫描。")
+        layout.addWidget(self.log_panel, 1)
 
-        btn_row = QHBoxLayout()
-        self.btn_preview = QPushButton("只读生成修复计划")
+        self.btn_preview = QPushButton("预览修复计划")
+        self.btn_preview.setToolTip("只读扫描目录，不会修改文件。")
         self.btn_preview.clicked.connect(self._preview)
-        btn_row.addWidget(self.btn_preview)
-        self.btn_start = QPushButton("开始修复")
+        self.btn_start = QPushButton("审阅并修复…")
         self.btn_start.setProperty("cssClass", "accent")
         self.btn_start.clicked.connect(self._start)
         self.btn_start.setEnabled(False)
-        btn_row.addWidget(self.btn_start)
 
-        self.btn_ai = QPushButton("🤖 冲突 NFO 检查")
+        self.btn_ai = QPushButton("AI 检查 NFO 冲突")
         self.btn_ai.setToolTip(
             "扫描目录，找出同一视频存在多个 NFO 的目录，用 AI 判断哪个最优、哪些冗余（只给建议，不自动删）。"
         )
         self.btn_ai.clicked.connect(self._ai_check_nfo)
-        btn_row.addWidget(self.btn_ai)
 
         self.btn_stop = QPushButton("停止")
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self._stop)
-        btn_row.addWidget(self.btn_stop)
-        btn_row.addStretch()
-        layout.addLayout(btn_row)
+        self.status = QLabel("未选择文件夹")
+        self._action_footer = ActionBar(
+            self.btn_start, secondary=(self.btn_preview,), running=(self.btn_stop,),
+            status=self.status, progress=self.progress, more=(self.btn_ai,),
+        )
+        layout.addWidget(self._action_footer)
 
     # ── AI 冲突 NFO 检查 ──
-    def _preview(self):
-        if busy(self) or not self._dir:
+    def _preview(self, *, automatic=False):
+        self._preview_timer.stop()
+        if busy(self):
+            return
+        if not self._dir:
+            self.log_panel.log_warning("请先选择媒体库目录。")
             return
         from utils.nfo import preview_nfo_fixes
+        from utils.video_preflight import ManualPreview
 
-        directory = self._dir
-        self._preview_worker = CallWorker(lambda cancel: preview_nfo_fixes([directory], cancel))
+        # A failed or cancelled refresh must never leave an older plan executable.
+        self._plan = None
+        self.btn_start.setEnabled(False)
+        self.progress.setValue(0)
+        self.log_panel.clear()
+        directory, extensions = self._dir, tuple(self.cfg.subtitle_extensions)
+
+        def build(cancel):
+            try:
+                return preview_nfo_fixes([directory], cancel, subtitle_exts=extensions,
+                                         automatic=automatic)
+            except ManualPreview as exc:
+                return {"manual": str(exc)}
+
+        self._preview_worker = CallWorker(build)
+        self._preview_worker.settings = directory, extensions
         self._preview_worker.result.connect(self._show_plan)
-        self._preview_worker.error.connect(self.log_panel.log_error)
-        start_task(self, self._preview_worker, "生成NFO/关联资源修复计划")
+        self._start_read(self._preview_worker, "生成 NFO 与关联资源修复计划")
+
+    def _start_read(self, worker, title):
+        worker.error.connect(self._read_failed)
+        worker.finished.connect(self._read_finished)
+        self.btn_stop.setEnabled(start_task(self, worker, title))
+        if self.btn_stop.isEnabled():
+            self.status.setText(title + "…")
+            self.log_panel.log_info(title + "…")
+        else:
+            self.status.setText("未启动，请查看日志。")
+
+    def _read_failed(self, message):
+        self.log_panel.log_error(message)
+        self.status.setText("读取失败，请核对目录后重试。")
+
+    def _read_finished(self):
+        self.btn_stop.setEnabled(False)
+        if self.sender()._stopped:
+            self.status.setText("检查已取消。")
+            self.log_panel.log_warning("已取消本次检查，未修改文件。")
+        elif self.status.text().endswith("…"):
+            self.status.setText("检查结束，详见日志。")
 
     def _show_plan(self, plan):
+        if getattr(self.sender(), "_stopped", False):
+            return
+        if self.sender() and self.sender().settings != (self._dir, tuple(self.cfg.subtitle_extensions)):
+            self.status.setText("目录或字幕设置已改变，请重新预览。")
+            return
+        if isinstance(plan, dict) and plan.get("manual"):
+            self.status.setText(f"{plan['manual']}，请点「预览修复计划」。")
+            self.log_panel.log_info(self.status.text())
+            return
         self._plan = plan
         self.log_panel.clear()
+        if not plan:
+            self.status.setText("无需修复。")
+            self.log_panel.log_info("未找到需要修复的 NFO 或关联文件。")
+            return
         for row in plan:
-            self.log_panel.log_info(row["source"] + " → " + row["target"] + " | " + row["status"])
-        self.btn_start.setEnabled(bool(plan) and all(row["status"] == "ready" for row in plan))
+            reason = "可修复" if row["status"] == "ready" else "目标已存在"
+            source = os.path.relpath(row["source"], self._dir)
+            target = os.path.relpath(row["target"], self._dir)
+            change = f"{source} → {target}" if source != target else f"{source}（修正内容）"
+            self.log_panel.log_info(f"{change} · {reason}")
+        conflicts = sum(row["status"] != "ready" for row in plan)
+        if conflicts:
+            self.log_panel.log_warning(f"{conflicts} 项存在冲突。请先核对目标，再重新生成计划。")
+        self.status.setText(f"{conflicts} 项冲突，请处理后重新预览。" if conflicts
+                            else f"共 {len(plan)} 项改动。请核对原路径和目标路径。")
+        self.btn_start.setEnabled(not conflicts)
 
     def _ai_check_nfo(self) -> None:
         if busy(self):
             return
-        if not self.cfg.ai_enabled or not self._dir:
-            QMessageBox.information(self, "准备AI检查", "先选择目录并在设置启用AI。")
+        if not self._dir or not self.cfg.ai_enabled:
+            self.log_panel.log_warning("请先添加文件夹。" if not self._dir else "请先在设置中启用 AI。")
             return
         cfg, directory = copy.deepcopy(self.cfg), self._dir
 
@@ -209,8 +264,7 @@ class NFOPage(QWidget):
         self._ai_nfo_worker.result.connect(
             lambda rows: self.log_panel.log_info("\n".join(rows) or "未发现同一视频的NFO冲突。")
         )
-        self._ai_nfo_worker.error.connect(self.log_panel.log_error)
-        start_task(self, self._ai_nfo_worker, "比较同一视频的NFO内容")
+        self._start_read(self._ai_nfo_worker, "比较同一视频的 NFO 内容")
 
     # ── 拖拽支持 ──
     def dragEnterEvent(self, event):
@@ -234,6 +288,11 @@ class NFOPage(QWidget):
             return
         self._dir = d
         self.dir_label.setText(d)
+        self.dir_label.setToolTip(d)
+        self.status.setText("小目录将自动预览。也可手动预览全部子目录。")
+        self._preview_timer.start()
+        self.log_panel.clear()
+        self.progress.setValue(0)
         self._plan = None
         self.btn_start.setEnabled(False)
 
@@ -247,20 +306,26 @@ class NFOPage(QWidget):
             return
         if not self._dir:
             return
+        if (self._plan and self._preview_worker is not None and
+                self._preview_worker.settings != (self._dir, tuple(self.cfg.subtitle_extensions))):
+            self._plan = None
+            self.btn_start.setEnabled(False)
+            self.status.setText("目录或字幕设置已改变，请重新预览。")
+            return
         if not self._plan or any(row["status"] != "ready" for row in self._plan):
             QMessageBox.information(self, "先审阅计划", "请先只读生成计划，排除关联文件冲突。")
             return
-        detail = "\n".join(row["source"] + " → " + row["target"] for row in self._plan)
-        if (
-            QMessageBox.question(
-                self,
-                "确认NFO修复计划",
-                detail + "\n\n原文件会保留备份。执行以上同一计划？",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            != QMessageBox.Yes
+        plan = self._plan
+        if not ScrollableListDialog.ask(
+            self, title="确认 NFO 修复计划",
+            headline=f"将修复 {len(plan)} 项，原文件会保留备份。",
+            lines=[(row["source"] + " → " + row["target"] if row["source"] != row["target"]
+                    else row["source"] + "（修正内容）") for row in plan],
+            ok_text="开始修复",
         ):
+            return
+        if plan is not self._plan or busy(self, mutating=True):
+            self.log_panel.log_warning("计划已变化或另有写入任务，请稍后重新审阅。")
             return
 
         self.btn_start.setEnabled(False)
@@ -273,15 +338,20 @@ class NFOPage(QWidget):
         self._worker.log.connect(self.log_panel.log)
         self._worker.progress.connect(self.progress.setValue)
         self._worker.finished.connect(self._on_finished)
-        start_task(self, self._worker)
+        if start_task(self, self._worker):
+            self.status.setText("正在修复…")
+        else:
+            self.status.setText("未启动，请查看日志。")
+            self.btn_start.setEnabled(True)
+            self.btn_stop.setEnabled(False)
 
     def _stop(self) -> None:
-        if self._worker and self._worker.isRunning():
-            self._worker.stop()
-        self.btn_start.setEnabled(False)
+        self._preview_timer.stop()
+        stop_page(self)
         self.btn_stop.setEnabled(False)
 
     def shutdown(self) -> None:
+        self._preview_timer.stop()
         stop_page(self)
 
     def _on_finished(self, fixed: int, renamed: int) -> None:
@@ -290,15 +360,22 @@ class NFOPage(QWidget):
         self.btn_stop.setEnabled(False)
         self.log_panel.log("─" * 50)
         stats = getattr(self._worker, "stats", {})
+        if stats.get("operations"):
+            # The task center may already have cached an empty backup list.
+            # No video content changed, so do not enqueue a reanalysis.
+            events.media_changed.emit([])
         if stats.get("cancelled") or getattr(self._worker, "_stopped", False):
+            self.status.setText("修复已取消，详见日志。")
             self.progress.setValue(0)
             self.log_panel.log_warning(f"已取消；内容修正 {fixed} 项，关联重命名 {renamed} 项。")
         elif stats.get("error") or stats.get("fail"):
+            self.status.setText("部分或全部修复失败，请检查日志。")
             self.progress.setValue(0)
             self.log_panel.log_error(
                 "NFO修复失败或部分失败：" + str(stats.get("error") or stats.get("fails") or "")
             )
         else:
+            self.status.setText(f"内容修正 {fixed} 项，关联重命名 {renamed} 项。")
             self.log_panel.log_success(
                 f"NFO修复完成：内容修正 {fixed} 项，关联重命名 {renamed} 项。"
             )

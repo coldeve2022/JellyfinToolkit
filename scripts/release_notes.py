@@ -60,21 +60,19 @@ VERSION_HEAD_RE = re.compile(r"^##\s+\[?(\d+(?:\.\d+)*)\]?", re.M)
 
 INSTALL_BLOCK = """## 安装
 
-1. 下载下面的 `JellyfinToolkit-*.zip`
-2. 解压到任意目录
-3. 双击 `JellyfinToolkit.exe`
-
-> 首次运行前建议核对压缩包的 SHA256（附件里有 `.sha256` 文件）。
+1. 下载附件中的 `JellyfinToolkit-*-win64.zip`，用同名 `.sha256` 文件核对下载是否完整。
+2. 升级前退出旧版，备份原资料库。将新版完整解压到新的可写目录，保留 `_internal` 文件夹。
+3. 双击 `JellyfinToolkit.exe`。升级用户请在资料库管理器中选择原资料库，并核对路径。
 
 ## 系统要求
 
 - Windows 10/11（64 位）
-- FFmpeg / ffprobe（可选，但视频修复、转码、分集合并需要）
-  下载后放到程序目录的 `bin/` 子目录，或在「设置 → FFmpeg 转码设置」里指定路径
+- 入库校验、本地压缩、视频修复、转码和分集合并等功能需另备 FFmpeg 和 ffprobe。将两者放入程序目录的 `bin/`，或在「设置 → 媒体工具」配置路径并运行环境自检。
+- GitHub 标准包不附带上述工具、映简、Faster-Whisper、字幕模型或 Lada。仅使用本地压缩时无需映简。
 
 ## 数据位置
 
-`%APPDATA%\\JellyfinToolkit\\` —— 想做成便携版，就在程序目录里新建一个空的 `portable.txt`。
+默认使用程序目录，也可以选择外部资料库。请保留资料库中的 `config.json`、`profile.json`、`data/`、`backups/` 和自定义备份目录。程序目录的 `data-profile.json` 只记录本机选择。
 """
 
 

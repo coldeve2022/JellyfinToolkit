@@ -1,5 +1,5 @@
 """Shared text filtering and numeric sorting without losing action identities."""
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QItemSelection, QItemSelectionModel
 from PySide6.QtWidgets import QWidget, QHBoxLayout, QLineEdit, QLabel, QTableWidgetItem
 
 
@@ -18,7 +18,10 @@ class TableSearch(QWidget):
     def __init__(self, tables, parent=None):
         super().__init__(parent)
         self.tables = list(tables)
-        self._queued = False
+        self._pending = QTimer(self)
+        self._pending.setSingleShot(True)
+        self._pending.timeout.connect(self.apply)
+        self._search_rows = {}
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         self.input = QLineEdit()
@@ -29,35 +32,53 @@ class TableSearch(QWidget):
         row.addWidget(self.count)
         self.input.textChanged.connect(self.apply)
         for table in self.tables:
-            table.model().rowsInserted.connect(self.schedule)
-            table.model().rowsRemoved.connect(self.schedule)
-            table.model().modelReset.connect(self.schedule)
-            table.model().dataChanged.connect(self.schedule)
+            for signal in (table.model().rowsInserted, table.model().rowsRemoved,
+                           table.model().modelReset, table.model().dataChanged,
+                           table.model().layoutChanged):
+                signal.connect(self.schedule)
 
     def schedule(self, *args):
-        if not self._queued:
-            self._queued = True
-            QTimer.singleShot(0, self, self.apply)
+        if self._search_rows:
+            self._search_rows.clear()
+        if not self._pending.isActive():
+            self._pending.start(0)
+
+    def ensure_current(self):
+        """A plan may be requested synchronously after a sort or data change."""
+        if self._pending.isActive():
+            self.apply()
 
     def apply(self, *args):
-        self._queued = False
+        self._pending.stop()
         words = self.input.text().casefold().split()
         visible = total = 0
         for table in self.tables:
-            for row in range(table.rowCount()):
-                values = []
-                for column in range(table.columnCount()):
-                    item = table.item(row, column)
-                    if item:
-                        values += [item.text(), item.toolTip()]
-                text = " ".join(values).casefold()
-                show = all(word in text for word in words)
-                table.setRowHidden(row, not show)
-                if not show:
+            if not words and not table.verticalHeader().hiddenSectionCount():
+                visible += table.rowCount()
+                total += table.rowCount()
+                continue
+            if words and table not in self._search_rows:
+                rows = []
+                for row in range(table.rowCount()):
+                    values = []
                     for column in range(table.columnCount()):
                         item = table.item(row, column)
                         if item:
-                            item.setSelected(False)
+                            values.extend((item.text(), item.toolTip()))
+                    rows.append(" ".join(values).casefold())
+                self._search_rows[table] = rows
+            corpus = self._search_rows.get(table)
+            dropped = QItemSelection()
+            selected = {index.row() for index in table.selectionModel().selectedRows()}
+            model = table.model()
+            for row in range(table.rowCount()):
+                show = not words or all(word in corpus[row] for word in words)
+                if table.isRowHidden(row) == show:
+                    table.setRowHidden(row, not show)
+                if not show and row in selected:
+                    dropped.select(model.index(row, 0), model.index(row, table.columnCount() - 1))
                 total += 1
                 visible += int(show)
+            if not dropped.isEmpty():
+                table.selectionModel().select(dropped, QItemSelectionModel.Deselect)
         self.count.setText(f"显示 {visible} / {total} 行")

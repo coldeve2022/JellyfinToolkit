@@ -99,6 +99,8 @@ def test_clean_worker_partial_failure_keeps_backup_and_actual_count(tmp_path, mo
         if url.endswith("/Users"):
             return 200, [{"Id":"admin", "Policy":{"IsAdministrator":True}}]
         if method == "GET":
+            if posts and url.endswith("/item"):
+                return 200, dict(posts[0])
             return 200, {"Id":url.rsplit("/",1)[-1], "Name":"Synthetic", "Tags":["发行:dirty"], "Genres":[]}
         posts.append(body)
         return (204, None) if len(posts) == 1 else (500, None)
@@ -118,6 +120,8 @@ def test_shared_sync_transaction_preserves_completed_items_after_network_error(t
         if url.endswith("/Users"):
             return 200, [{"Id":"admin"}]
         if method == "GET":
+            if posts and url.endswith("/item"):
+                return 200, dict(posts[0])
             return 200, {"Id":url.rsplit("/",1)[-1], "Name":"Synthetic", "Tags":["发行:dirty"], "Genres":[]}
         posts.append(body)
         if len(posts) == 2:

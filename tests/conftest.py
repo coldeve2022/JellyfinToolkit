@@ -88,77 +88,107 @@ def qapp():
     yield app
 
 
-#: 哪些用例留下了后台任务（session 收尾时汇总打印）
+# 归因给创建任务的用例。已退出、只等结果信号的任务单独统计。
 _LEFTOVER_TASKS: list[str] = []
+_DELIVERY_WAITS: list[str] = []
+
+
+def _app():
+    # 纯逻辑测试不需要导入 Qt，也不为清理工作创建 QApplication。
+    widgets = sys.modules.get("PySide6.QtWidgets")
+    return widgets.QApplication.instance() if widgets is not None else None
+
+
+def _owned_windows(app):
+    """只处理测试创建的独立窗口。Qt 自有的工具提示、子窗口由各自的父对象管理。"""
+    from shiboken6 import isValid, ownedByPython
+
+    return {widget for widget in app.topLevelWidgets()
+            if isValid(widget) and widget.parent() is None and ownedByPython(widget)}
+
+
+def _wait_for_workers(app, windows, nodeid) -> bool:
+    """先投递已完成结果，再通过正常的 stop 和退出信号收尾，绝不摘除活线程。"""
+    import time
+
+    from PySide6.QtCore import QThread
+    from shiboken6 import isValid
+
+    services = sys.modules.get("ui.services")
+    manager = services.TaskManager._instance if services is not None else None
+    if manager is not None and not isValid(manager):
+        manager = None
+
+    def live_threads():
+        threads = set()
+        for widget in windows:
+            if not isValid(widget):
+                continue
+            threads.update(widget.findChildren(QThread))
+            threads.update(w for w in vars(widget).values() if isinstance(w, QThread))
+        if manager is not None:
+            threads.update(e["worker"] for e in manager._active.values()
+                           if isinstance(e["worker"], QThread))
+        return [w for w in threads if isValid(w) and w.isRunning()]
+
+    def pending():
+        return (manager is not None and manager.running()) or bool(live_threads())
+
+    if not pending():
+        return True
+    running = live_threads()
+    if running:
+        names = ", ".join(type(w).__name__ for w in running)
+        _LEFTOVER_TASKS.append(f"{nodeid}：等待 {len(running)} 个运行中的线程（{names}）")
+    else:
+        _DELIVERY_WAITS.append(nodeid)
+
+    def wait(seconds):
+        deadline = time.monotonic() + seconds
+        while pending() and time.monotonic() < deadline:
+            app.processEvents()
+            if pending():
+                time.sleep(0.005)
+        return not pending()
+
+    if wait(0.25):
+        return True
+    _LEFTOVER_TASKS.append(f"{nodeid}：仍有任务未结束，已请求停止")
+    if manager is not None:
+        manager.stop_all()
+    for worker in live_threads():
+        stop = getattr(worker, "stop", None)
+        if callable(stop):
+            stop()
+        else:
+            worker.requestInterruption()
+    return wait(5)
 
 
 @pytest.fixture(autouse=True)
-def _drain_background_tasks(request):
-    """用例之间不留后台任务。
+def _drain_background_tasks(request, _restore_data_root):
+    """每例独立收尾，再归还该例临时目录。仅调用 processEvents 不保证投递 DeferredDelete。
 
-    `TaskManager` 是**进程级单例**，而 `start_task` 判断"能不能开始"用的是全局
-    状态（有写任务在跑就拒绝）。上一个用例没停干净的 worker 会让下一个用例的
-    启动被静默拒绝，表现为"某两个用例单独跑都过、全量跑必挂一个且每次挂的
-    还不是同一个"——最典型的就是
-    `test_gui_smoke::test_censorship_page_classifies` 与
-    `test_input_workflows_followup::test_folder_picker_…[censorship-…]` 交替失败。
-
-    这里做两件事：
-    1. 每个用例开始前把残留任务收掉（顺带记录是谁留下的，收尾时汇总）；
-    2. 实在收不掉就直接清空注册表 —— 测试宁可丢一个僵尸条目，
-       也不要让污染传递给下一个用例。
+    未经 qtbot.addWidget 注册的旧页面也可能订阅全局信号。让它们留到会话结束会使
+    一次人工确认触发之前每个版本检索页面的后台刷新。
     """
-    from PySide6.QtWidgets import QApplication
+    app = _app()
+    existing = _owned_windows(app) if app is not None else set()
+    yield
 
-    if QApplication.instance() is None:
-        yield
+    app = _app()
+    if app is None:
         return
-
-    import time
-
-    from PySide6.QtCore import QObject
+    from PySide6.QtCore import QEvent
     from shiboken6 import isValid
 
-    from ui.services import TaskManager
-
-    manager = TaskManager.instance()
-    manager._poll()
-    if manager._active:
-        _LEFTOVER_TASKS.append(f"{request.node.nodeid}：开始前残留 {len(manager._active)} 个")
-        try:
-            manager.stop_all()
-        except Exception:  # noqa: BLE001 - 清理失败不该把这个用例判成失败
-            pass
-        # 关键：必须**真的等线程退出**再放手。
-        # 早先这里直接 `manager._active.clear()`，等于把还在跑的 QThread 从注册表
-        # 摘掉 —— 没有引用管理之后它们会随解释器收尾一起析构，触发
-        # "QThread destroyed while running"，进程以非零码结束、且连 pytest 的
-        # 汇总行都打不出来（表现为"全部用例都通过，CI 却红"）。
-        for entry in list(manager._active.values()):
-            worker = entry["worker"]
-            stop = getattr(worker, "stop", None)
-            if callable(stop):
-                try:
-                    stop()
-                except (RuntimeError, TypeError):
-                    pass
-            if isinstance(worker, QObject) and isValid(worker):
-                try:
-                    worker.wait(5000)
-                except (RuntimeError, TypeError):
-                    pass
-        deadline = time.monotonic() + 3.0
-        while manager._active and time.monotonic() < deadline:
-            manager._poll()
-            QApplication.processEvents()
-            time.sleep(0.02)
-        if manager._active:
-            # 极少数连 wait 都收不掉的，才强制摘除 —— 且必须记录，别静默
-            _LEFTOVER_TASKS.append(
-                f"{request.node.nodeid}：wait 后仍有 {len(manager._active)} 个，强制清空"
-            )
-            manager._active.clear()
-    yield
+    windows = _owned_windows(app) - existing
+    if not _wait_for_workers(app, windows, request.node.nodeid):
+        pytest.fail("后台线程未在 5 秒内退出，不销毁其窗口和任务管理器")
+    for widget in windows:
+        if isValid(widget):
+            widget.deleteLater()
+    app.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
 def pytest_sessionfinish(session, exitstatus):  # noqa: ARG001
@@ -181,26 +211,37 @@ def pytest_sessionfinish(session, exitstatus):  # noqa: ARG001
     import gc
     import sys
 
+    if "PySide6.QtWidgets" not in sys.modules:
+        return
+
     def _mark(text):
         """阶段标记：崩溃时用它定位死在哪一步（stderr 不会被 pytest 捕获）。"""
         print(f"[sessionfinish] {text}", file=sys.stderr, flush=True)
 
     _mark("start")
+    app = _app()
+    _mark(f"app={app is not None}")
+    idle = app is None or _wait_for_workers(app, _owned_windows(app), "sessionfinish")
+
+    if _DELIVERY_WAITS:
+        _mark(f"已退出、在用例收尾时等待结果投递：{len(_DELIVERY_WAITS)} 例")
+        for nodeid in _DELIVERY_WAITS:
+            _mark(f"结果投递：{nodeid}")
 
     if _LEFTOVER_TASKS:
         reporter = session.config.pluginmanager.get_plugin("terminalreporter")
-        lines = ["", "⚠️ 以下用例留下了未结束的后台任务（已在本轮被强制收掉）："]
+        lines = ["", "⚠️ 以下用例结束时仍有后台任务："]
         lines += [f"   - {item}" for item in _LEFTOVER_TASKS]
         if reporter is not None:
             reporter.write_line("\n".join(lines))
         else:
             print("\n".join(lines))
 
+    if not idle:
+        _mark("后台线程未退出，不销毁窗口和任务管理器")
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+        return
     from PySide6.QtCore import QEvent
-    from PySide6.QtWidgets import QApplication
-
-    app = QApplication.instance()
-    _mark(f"app={app is not None}")
 
     # 1) 顶层部件：先真的销毁，别留给解释器收尾阶段
     if app is not None:

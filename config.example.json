@@ -54,7 +54,8 @@
     ".m2ts"
   ],
   "min_video_size_mb": 10,
-  "theme": "dark",
+  "theme": "light",
+  "reduce_motion": false,
   "_comment_codec": "留空 = 自动探测本机真正可用的编码器（推荐）。也可填 h264_nvenc / h264_qsv / h264_amf / libx264。",
   "ffmpeg_gpu_codec": "",
   "_comment_hwaccel": "留空 = 自动。可选 cuda / d3d11va / dxva2 / qsv / amf / vaapi / videotoolbox / none。",
@@ -110,6 +111,8 @@
   "jellyfin_server": "http://localhost:8096",
   "jellyfin_api_key": "",
   "merge_ffmpeg_path": "",
+  "yj_cli": "",
+  "yj_catalogue": "",
   "merge_output_container": "mp4",
   "merge_original_subfolder": "_merged_originals",
   "_comment_backup_root": "留空 = 落到数据目录下的 backups/（推荐，任何机器都能用）。也可填一个大容量盘路径。",

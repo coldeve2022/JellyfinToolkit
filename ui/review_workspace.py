@@ -4,11 +4,13 @@ from PySide6.QtGui import QColor, QPen
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QProgressBar,
     QLineEdit, QComboBox, QListWidget, QListView, QStyledItemDelegate,
-    QAbstractItemView, QStyle, QTabWidget, QFrame, QScrollArea,
-    QStackedWidget, QSplitter, QSizePolicy, QMenu, QDialog, QMessageBox, QTableWidget,
+    QAbstractItemView, QStyle, QFrame, QScrollArea,
+    QStackedWidget, QSplitter, QSizePolicy, QDialog, QMessageBox, QTableWidget,
 )
 from ui import theme
+from ui.glass import GlassTabWidget
 from ui.widgets import LogPanel
+from ui.workflow import ActionMenu, PageHeader
 
 COUNT_ROLE = Qt.UserRole + 10
 
@@ -37,8 +39,11 @@ class PillDelegate(QStyledItemDelegate):
         facet = index.data(Qt.UserRole)
         label = (("类型 · " if facet[0] == "genre" else "") + (index.data(Qt.UserRole + 11) or facet[1])) if facet else index.data()
         count = index.data(COUNT_ROLE)
-        width = option.fontMetrics.horizontalAdvance(label + "  " + (str(count) if count is not None else "")) + 26
-        return QSize(min(250, max(64, width)), max(28, option.fontMetrics.height() + 12))
+        # Match paint()'s text margins and count gap even on compact Windows fonts.
+        width = option.fontMetrics.horizontalAdvance(label) + 30
+        if count is not None:
+            width += option.fontMetrics.horizontalAdvance(str(count))
+        return QSize(min(250, max(76, width)), max(28, option.fontMetrics.height() + 12))
 
     def paint(self, painter, option, index):
         painter.save()
@@ -131,61 +136,50 @@ def build_review_workspace(p):
     root = QVBoxLayout(p)
     root.setContentsMargins(12, 10, 12, 8)
     root.setSpacing(6)
-    title = QLabel("快速打标")
-    title.setProperty("cssClass", "page-title")
     p.btn_analyze = QPushButton("开始分析")
     p.btn_analyze.setProperty("cssClass", "accent")
     p.btn_analyze.clicked.connect(p._start)
     p.btn_undo = QPushButton("撤销")
+    p.btn_undo.setEnabled(False)
     p.btn_undo.setToolTip("撤销上次人工打标 · Ctrl+Z")
     p.btn_undo.clicked.connect(p._undo)
-    p.tools_button = QPushButton("更多工具 ▾")
-    menu = QMenu(p.tools_button)
-    p.tools_button.setMenu(menu)
 
     def action(attr, text, callback):
         button = QPushButton(text, p)
         button.clicked.connect(callback)
-        button.hide()
         setattr(p, attr, button)
-        entry = menu.addAction(text)
-        entry.triggered.connect(button.click)
-        menu.aboutToShow.connect(lambda: entry.setEnabled(button.isEnabled()))
-        return button
 
     action("_order_btn", "队列顺序", p._toggle_order)
     action("_restore_skipped_btn", "恢复跳过的作品", p._restore_skipped)
-    menu.addSeparator()
     action("btn_ai_like", "AI 复核 · 可能喜欢", lambda: p._ai_recheck("like"))
     action("btn_ai_del", "AI 复核 · 建议删除", lambda: p._ai_recheck("delete"))
     action("btn_ai_review", "AI 批量预判待复核", p._ai_review_and_mark)
     action("btn_ai_score", "AI 语义打分", p._ai_score_all)
-    p.ai_tools_toggle = p.tools_button
-    p._order_label = QLabel(p)
-    p._order_label.hide()
     p._sync_order_ui()
-    menu.aboutToShow.connect(lambda: menu.actions()[0].setText(p._order_btn.text()))
     p.log_dialog = QDialog(p)
     p.log_dialog.setWindowTitle("快速打标 · 任务日志")
     p.log_dialog.resize(740, 400)
     log_layout = QVBoxLayout(p.log_dialog)
     p.log = LogPanel()
     log_layout.addWidget(p.log)
-    menu.addSeparator()
-    menu.addAction("任务日志…", p.log_dialog.show)
-    menu.addAction("快捷键说明…", lambda: QMessageBox.information(
+    action("btn_log", "任务日志…", p.log_dialog.show)
+    action("btn_shortcuts", "快捷键说明…", lambda: QMessageBox.information(
         p, "卡片快判快捷键", "→ 喜欢/保留　← 不喜欢　↓ 暂时跳过\n空格打开文件夹　Enter 播放　Ctrl+Z 撤销\n表格：点击表头排序；拖动列边界调整宽度；拖动表头调整列顺序。"))
-    header = _row(root, title)
-    header.addStretch()
-    for w in (p.btn_analyze, p.btn_undo, p.tools_button):
-        header.addWidget(w)
+    p.tools_button = ActionMenu("更多操作", (
+        p._order_btn, p._restore_skipped_btn, None,
+        p.btn_ai_like, p.btn_ai_del, p.btn_ai_review, p.btn_ai_score, None,
+        p.btn_log, p.btn_shortcuts,
+    ))
+    p.ai_tools_toggle = p.tools_button
+    root.addWidget(PageHeader("快速打标", actions=(p.tools_button, p.btn_undo, p.btn_analyze)))
 
     p.filter_text = QLineEdit()
     p.filter_text.setPlaceholderText("搜索名称 / 番号 / 演员 / 标签 / 理由…")
     p.filter_text.setClearButtonEnabled(True)
     p.filter_toggle = QPushButton("标签筛选")
     p.filter_toggle.setCheckable(True)
-    p.btn_view = QPushButton("☷ 卡片视图")
+    p.btn_view = QPushButton("卡片视图")
+    p.btn_view.hide()
     p.btn_view.clicked.connect(p._toggle_view)
     search_row = _row(root, p.filter_text, p.filter_toggle, p.btn_view)
     search_row.setStretch(0, 1)
@@ -195,7 +189,7 @@ def build_review_workspace(p):
 
     p.workspace_splitter = QSplitter(Qt.Horizontal)
     root.addWidget(p.workspace_splitter, 1)
-    p.main_tabs = QTabWidget()
+    p.main_tabs = GlassTabWidget()
     p.main_tabs.setMinimumSize(0, 0)
     p.main_tabs.setUsesScrollButtons(True)
     p.workspace_splitter.addWidget(p.main_tabs)
@@ -262,19 +256,42 @@ def build_review_workspace(p):
             p._apply_filters()
     p.facet_selection.currentIndexChanged.connect(selection_mode)
 
-    pending = QScrollArea()
-    pending.setWidgetResizable(True)
-    pending.setFrameShape(QFrame.NoFrame)
     p.card = QFrame()
     p.card.setProperty("cssClass", "panel-card")
-    p.card_lay = QVBoxLayout(p.card)
-    p.card_lay.setContentsMargins(12, 12, 12, 12)
-    pending.setWidget(p.card)
-    p.main_tabs.addTab(pending, "待复核 · 快判")
+    pending = QVBoxLayout(p.card)
+    pending.setContentsMargins(6, 6, 6, 6)
+    p.card_scroll = QScrollArea()
+    p.card_scroll.setWidgetResizable(True)
+    p.card_scroll.setFrameShape(QFrame.NoFrame)
+    details = QWidget()
+    p.card_lay = QVBoxLayout(details)
+    p.card_lay.setContentsMargins(6, 2, 6, 4)
+    p.card_scroll.setWidget(details)
+    pending.addWidget(p.card_scroll, 1)
+    # Keep the four decisions reachable even when the metadata needs to scroll.
+    p.decisions = QWidget()
+    choices = QHBoxLayout(p.decisions)
+    choices.setContentsMargins(0, 4, 0, 0)
+    choices.setSpacing(6)
+    for text, action, role, tip in (
+        ("建议删除　←", "delete", "danger", "仅记录建议，归档前仍须审阅。"),
+        ("跳过　↓", "skip", "", "先搁置，可从更多操作中恢复。"),
+        ("仅保留", "protect", "", "保留文件，不作为喜好样本。"),
+        ("喜欢　→", "keep", "success", "保留并作为喜好样本。"),
+    ):
+        button = QPushButton(text)
+        if role:
+            button.setProperty("cssClass", role)
+        button.setToolTip(tip)
+        button.clicked.connect(lambda _, key=action: p._label(key))
+        choices.addWidget(button)
+    pending.addWidget(p.decisions)
+    p.main_tabs.addTab(p.card, "待复核 · 快判")
     p.tab_like = p._make_table(["番号", "名称", "命中度", "理由", "标签 / 类型 / 演员"])
     p.tab_del = p._make_table(["番号", "名称", "命中度", "理由", "标签 / 类型 / 演员"])
     p.tab_done = p._make_table(["番号", "名称", "打标", "大小"])
     p._list_stack, p._list_cardlay = {}, {}
+    p._card_views = {}
     for key, table, name in (("like", p.tab_like, "可能喜欢"), ("del", p.tab_del, "建议删除"), ("done", p.tab_done, "已打标")):
         stack = QStackedWidget()
         stack.setMinimumSize(0, 0)
@@ -286,7 +303,29 @@ def build_review_workspace(p):
         layout = QVBoxLayout(cards)
         layout.setSpacing(8)
         scroll.setWidget(cards)
-        stack.addWidget(scroll)
+        view = QWidget()
+        column = QVBoxLayout(view)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.addWidget(scroll, 1)
+        pager = QWidget()
+        controls = QHBoxLayout(pager)
+        controls.setContentsMargins(4, 2, 4, 0)
+        first, back = QPushButton("首页"), QPushButton("上一页")
+        forward, last = QPushButton("下一页"), QPushButton("末页")
+        status = QLabel()
+        status.setAlignment(Qt.AlignCenter)
+        controls.addWidget(first)
+        controls.addWidget(back)
+        controls.addWidget(status, 1)
+        controls.addWidget(forward)
+        controls.addWidget(last)
+        column.addWidget(pager)
+        stack.addWidget(view)
+        p._card_views[key] = dict(scroll=scroll, pager=pager, first=first, back=back,
+                                  forward=forward, last=last, status=status, start=0, rows=[])
+        for button, command in ((first, "first"), (back, "back"), (forward, "forward"), (last, "last")):
+            button.clicked.connect(lambda _, k=key, op=command: p._turn_cards(k, op))
+        pager.hide()
         p._list_stack[key], p._list_cardlay[key] = stack, layout
         p.main_tabs.addTab(stack, name)
     ai_tab = QWidget()
@@ -297,13 +336,24 @@ def build_review_workspace(p):
     p.ai_suggestions = p._make_table(["采纳", "作品", "AI建议", "依据", "标签/类型/演员"])
     ai_layout.addWidget(p.ai_suggestions, 1)
     adopt, undo_ai = QPushButton("采纳勾选建议…"), QPushButton("撤销上次采纳")
+    p.btn_adopt, p.btn_undo_ai = adopt, undo_ai
+    adopt.setEnabled(False)
+    undo_ai.setEnabled(False)
+    p.ai_suggestions.itemChanged.connect(p._sync_adoption_buttons)
     adopt.clicked.connect(p._adopt_ai_suggestions)
     undo_ai.clicked.connect(p._undo_ai_adoption)
     _row(ai_layout, adopt, undo_ai)
     p.main_tabs.addTab(ai_tab, "AI 建议")
     p.filter_counts = QLabel("尚未分析")
     p.filter_counts.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-    root.addWidget(p.filter_counts)
+    p.btn_archive_review = QPushButton()
+    p.btn_archive_review.hide()
+    p.btn_archive_review.setToolTip("仅发送到删除暂存页，核对文件后仍须单独确认归档。")
+    p.btn_archive_review.clicked.connect(p._send_archive_review)
+    for table in (p.tab_del, p.tab_done):
+        table.itemSelectionChanged.connect(p._sync_archive_review)
+    result_line = _row(root, p.filter_counts, p.btn_archive_review)
+    result_line.setStretch(0, 1)
     p.progress = QProgressBar()
     p.progress.setFixedHeight(5)
     p.progress.setTextVisible(False)

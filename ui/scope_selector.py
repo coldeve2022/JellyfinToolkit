@@ -5,9 +5,10 @@ import copy
 import hashlib
 import json
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Slot
+from PySide6.QtGui import QShortcut, QKeySequence
 from PySide6.QtWidgets import (
-    QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QDialog,
+    QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QFrame,
     QListWidget, QListWidgetItem, QPlainTextEdit, QRadioButton,
     QDialogButtonBox,
 )
@@ -23,15 +24,20 @@ def selection_source(cfg):
 
 
 class ScopeBar(QWidget):
-    def __init__(self, cfg, parent=None):
+    def __init__(self, cfg, parent=None, *, host=None):
         super().__init__(parent)
         self.cfg = cfg
+        self._host = host
+        self._required = True
         self._dialog = None
         self._worker = None
+        self.setObjectName("scope-bar")
+        self.setAttribute(Qt.WA_StyledBackground)
         row = QHBoxLayout(self)
         row.setContentsMargins(12, 6, 12, 6)
         self.summary = QLabel()
         self.summary.setObjectName("scope-summary")
+        self.summary.setTextFormat(Qt.PlainText)
         self.summary.setWordWrap(True)
         row.addWidget(self.summary, 1)
         self.choose_button = QPushButton("选择媒体库 / 目录…")
@@ -56,31 +62,51 @@ class ScopeBar(QWidget):
         return any(busy(page) for page in getattr(self.window(), "_pages", []))
 
     def _tasks_changed(self):
-        self.choose_button.setEnabled(not self._tasks_running())
+        running = self._tasks_running()
+        self.choose_button.setEnabled(self._dialog is not None or not running)
+        if self._dialog is not None:
+            self.reload_button.setEnabled(not running)
+            self.save_button.setEnabled(not running)
+            self.scan_button.setEnabled(not running)
+
+    def set_context(self, required):
+        if required != self._required:
+            self._required = required
+            self.refresh()
 
     def refresh(self):
         ready = self.selection_ready()
         if not ready:
-            text = "库分析范围：未选择。请先选择电影、动漫等媒体库或目录，再开始分析。"
+            text = ("未选择分析范围，选择媒体库或目录后即可分析。" if self._required
+                    else "未选择媒体库。可直接添加本地文件。")
+            full = text
         else:
             selected = set(getattr(self.cfg, "library_scope_ids", []))
             catalog = {row["id"]: row["name"] for row in getattr(self.cfg, "library_scope_catalog", [])
                        if isinstance(row, dict) and "id" in row and "name" in row}
             names = [catalog.get(key, "未解析的媒体库") for key in sorted(selected)]
             names += list(getattr(self.cfg, "library_scope_paths", []))
-            text = "库分析范围：" + ("；".join(names) if names else "全部媒体库（已明确选择，会合并分析）")
+            full = "库分析范围：" + ("；".join(names) if names else "全部媒体库（已明确选择，会合并分析）")
+            text = full
+            if names and (len(full) > 36 or len(names) > 2):
+                first = names[0]
+                text = "库分析范围：" + (first[:12] + "…" + first[-10:] if len(first) > 23 else first)
+                if len(names) > 1:
+                    text += f" 等 {len(names)} 项"
         self.summary.setText(text)
-        self.summary.setToolTip(text + "\n影响概览、画像、打标、删除建议、从库挑选和自动化；手动添加文件按其输入处理。")
+        self.summary.setAccessibleDescription(full)
+        self.summary.setToolTip(full + "\n影响概览、画像、打标、删除建议、从库挑选和自动化；手动添加文件按其输入处理。")
         # 未选范围时把提示标成警示色、按钮改成动作句：整页禁用曾让用户
         # 以为"功能坏了"，而唯一线索只有这一行灰字。
-        self.summary.setProperty("scopeWarning", not ready)
+        self.summary.setProperty("scopeWarning", self._required and not ready)
         style = self.summary.style()
         if style is not None:
             style.unpolish(self.summary)
             style.polish(self.summary)
-        self.choose_button.setText(
-            "选择媒体库 / 目录…" if ready else "① 先选择媒体库范围…")
-        self.choose_button.setProperty("cssClass", "" if ready else "accent")
+        self.choose_button.setText("返回当前页面" if self._dialog is not None else
+                                   "选择媒体库 / 目录" if ready else
+                                   "先选择媒体库范围" if self._required else "从库导入前选择范围")
+        self.choose_button.setProperty("cssClass", "accent" if self._required and not ready else "")
         button_style = self.choose_button.style()
         if button_style is not None:
             button_style.unpolish(self.choose_button)
@@ -122,19 +148,24 @@ class ScopeBar(QWidget):
         self.refresh()
         return True
 
-    def open_selector(self):
+    def open_selector(self, *, setup=False):
+        if self._dialog is not None:
+            self.dismiss()
+            return
         if self._tasks_running():
             self.summary.setText("任务正在进行；结束或停止后再选择分析范围。")
             return
-        if self._dialog is not None:
-            self._dialog.show()
-            self._dialog.raise_()
-            return
-        dialog = self._dialog = QDialog(self)
-        dialog.setWindowTitle("选择库分析范围")
-        dialog.resize(680, 560)
+        self._setup_mode = setup
+        self._source = selection_source(self.cfg)
+        self._keep_selection = self.selection_ready()
+        dialog = self._dialog = QFrame(self._host or self)
+        dialog.setProperty("cssClass", "panel-card")
         layout = QVBoxLayout(dialog)
-        hint = QLabel("选择电影、动漫等媒体库，或填写更细的目录。画像、打标和 AI 缓存会按范围保存。\n库和额外目录取并集；不会根据片名或有无番号自动判断所属库。")
+        layout.setContentsMargins(18, 14, 18, 14)
+        title = QLabel("库分析范围")
+        title.setProperty("cssClass", "page-title")
+        layout.addWidget(title)
+        hint = QLabel("勾选的媒体库和额外目录会一起分析。画像和打标记录按范围保存。")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         self.selected_mode = QRadioButton("只分析所选媒体库和额外目录")
@@ -149,11 +180,11 @@ class ScopeBar(QWidget):
         self.catalog_status = QLabel("读取服务器配置的媒体库；不会修改服务器或媒体文件。")
         self.catalog_status.setWordWrap(True)
         layout.addWidget(self.catalog_status)
-        reload_button = QPushButton("刷新媒体库列表")
+        reload_button = self.reload_button = QPushButton("刷新媒体库列表")
         reload_button.clicked.connect(self._load_catalog)
         layout.addWidget(reload_button)
         layout.addWidget(QLabel("额外目录（源服务器路径，每行一项；包含全部子目录）："))
-        self.path_edit = QPlainTextEdit("\n".join(self.cfg.library_scope_paths))
+        self.path_edit = QPlainTextEdit("\n".join(self.cfg.library_scope_paths) if self._keep_selection else "")
         self.path_edit.setPlaceholderText("例如 /media/movies 或 盘符:\\电影\\某分类；按完整目录边界匹配")
         self.path_edit.setMaximumHeight(100)
         layout.addWidget(self.path_edit)
@@ -162,19 +193,33 @@ class ScopeBar(QWidget):
         self.library_list.setEnabled(not all_selected)
         self.path_edit.setEnabled(not all_selected)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Save).setText("保存范围")
+        self.save_button = buttons.button(QDialogButtonBox.Save)
+        self.save_button.setText("保存范围")
+        self.scan_button = buttons.addButton("保存并扫描", QDialogButtonBox.ActionRole)
+        self.scan_button.clicked.connect(lambda: self._save_dialog(scan=True))
+        can_scan = getattr(self.window(), "_current_page_module", lambda: "")() == "insight"
+        if not can_scan:
+            self.scan_button.hide()
+        (self.scan_button if can_scan else self.save_button).setProperty("cssClass", "accent")
         buttons.button(QDialogButtonBox.Cancel).setText("取消")
         buttons.accepted.connect(self._save_dialog)
-        buttons.rejected.connect(dialog.reject)
+        buttons.rejected.connect(self.dismiss)
+        QShortcut(QKeySequence("Escape"), dialog, self.dismiss, context=Qt.WidgetWithChildrenShortcut)
         layout.addWidget(buttons)
-        self._catalog = copy.deepcopy(self.cfg.library_scope_catalog)
+        self._catalog = copy.deepcopy(self.cfg.library_scope_catalog) if self._keep_selection else []
         self._fill_catalog(self._catalog)
-        dialog.finished.connect(self._dialog_closed)
-        dialog.show()
+        from ui.glass import ButtonFeedback
+        ButtonFeedback(dialog)
+        if self._host is not None:
+            self._host.setCurrentIndex(self._host.addWidget(dialog))
+        else:
+            self.layout().addWidget(dialog)
+        self.refresh()
+        self.selected_mode.setFocus()
         self._load_catalog()
 
     def _fill_catalog(self, catalog):
-        selected = set(self.cfg.library_scope_ids)
+        selected = set(self.cfg.library_scope_ids) if self._keep_selection else set()
         if self.library_list.count():
             selected = {self.library_list.item(i).data(Qt.UserRole) for i in range(self.library_list.count())
                         if self.library_list.item(i).checkState() == Qt.Checked}
@@ -201,10 +246,17 @@ class ScopeBar(QWidget):
         source = copy.deepcopy(self.cfg)
         request = selection_source(self.cfg)
         self._worker = CallWorker(lambda stop: discover_scopes(source, should_stop=stop))
-        self._worker.result.connect(lambda rows: self._catalog_loaded(rows, request))
+        self._worker.request = request
+        self._worker.result.connect(self._receive_catalog)
         self._worker.error.connect(self.catalog_status.setText)
         self.catalog_status.setText("正在后台读取媒体库列表…")
-        start_task(self, self._worker, "读取可选媒体库")
+        if not start_task(self, self._worker, "读取可选媒体库"):
+            self.catalog_status.setText("未能开始读取，请重试或填写目录。")
+
+    @Slot(object)
+    def _receive_catalog(self, rows):
+        if self.sender() is self._worker:
+            self._catalog_loaded(rows, self._worker.request)
 
     def _catalog_loaded(self, rows, request):
         if self._dialog is None:
@@ -215,18 +267,41 @@ class ScopeBar(QWidget):
         self._catalog = rows
         self._fill_catalog(rows)
         self.catalog_status.setText(f"已发现 {len(rows)} 个媒体库。未发现时可手动填写额外目录。")
+        if self._setup_mode and not self._keep_selection and len(rows) == 1 and not self.path_edit.toPlainText().strip():
+            self.library_list.item(0).setCheckState(Qt.Checked)
+            self.catalog_status.setText("已预选唯一的媒体库。请核对范围后再保存或扫描。")
+        self._setup_mode = False
 
-    def _save_dialog(self):
+    def _save_dialog(self, *, scan=False):
+        if self._source != selection_source(self.cfg):
+            self.catalog_status.setText("连接发生变化，请取消后重新选择范围。")
+            return
         ids = [self.library_list.item(i).data(Qt.UserRole) for i in range(self.library_list.count())
                if self.library_list.item(i).checkState() == Qt.Checked]
-        if self.apply_selection(self._catalog, ids, self.path_edit.toPlainText().splitlines(),
+        if self.apply_selection(self._catalog, ids, [] if self.all_mode.isChecked() else self.path_edit.toPlainText().splitlines(),
                                 all_libraries=self.all_mode.isChecked()):
-            self._dialog.accept()
+            self.dismiss()
+            if scan:
+                window = self.window()
+                if window._current_page_module() == "insight":
+                    page = window._pages[window.stack.currentIndex()]
+                    if page.btn_scan.isEnabled():
+                        page.btn_scan.click()
+                    else:
+                        window.statusBar().showMessage("已保存范围。请等待当前任务结束后点击扫描库。", 10000)
+        else:
+            self.catalog_status.setText(self.summary.text())
 
-    def _dialog_closed(self):
+    def dismiss(self):
         dialog = self._dialog
+        if dialog is None:
+            return
         if self._worker and self._worker.isRunning():
             self._worker.stop()
         self._dialog = None
-        if dialog is not None:
-            dialog.deleteLater()
+        if self._host is not None:
+            self._host.setCurrentIndex(0)
+            self._host.removeWidget(dialog)
+        dialog.deleteLater()
+        self.refresh()
+        self.choose_button.setFocus()

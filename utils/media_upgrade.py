@@ -379,7 +379,7 @@ class MediaUpgradeService:
         self.data_dir = Path(data_dir).resolve()
         # TaskCenterPage reads OperationJournal() at DATA_DIR/media_operations.db.
         # Explicit snapshot roots keep tests isolated using the same sibling layout.
-        self.journal = journal if journal is not None else OperationJournal(self.data_dir.parent / 'media_operations.db')
+        self._journal = journal
         self.server = server
         from utils.media_server import server_identity
         origin = urlsplit(server_identity(getattr(cfg, 'jellyfin_server', '')))
@@ -401,7 +401,8 @@ class MediaUpgradeService:
         # 替换成功后把「有码 / 薄码 …」统一改成「无码破解」。关掉就完全不动标签，
         # 只做文件替换 —— 有人只想换文件、标签自己按内容重新判定。
         self.tag_sync_enabled = bool(getattr(cfg, 'sync_uncensored_tags', True))
-        self.local_db = str(getattr(cfg, 'jellyfin_db_path', '') or '')
+        self.local_db = ('' if getattr(cfg, 'library_source', '') == 'api'
+                         else str(getattr(cfg, 'jellyfin_db_path', '') or ''))
         # 一批里只备份一次 library.db：每行都备份会在盘上堆一串快照
         self._db_backed_up = False
         # 同一次操作里同一个文件会被算 4~6 遍哈希（配对、身份、落位前校验各一次）；
@@ -411,6 +412,13 @@ class MediaUpgradeService:
             self.configuration_error = '已配置服务器但缺少 API Key；无法快照和验证继承，请先完善配置'
         if server is None and getattr(cfg, 'jellyfin_api_key', ''):
             self.server = JellyfinInheritanceAdapter(cfg)
+
+    @property
+    def journal(self):
+        # Pairing alone must not initialize the operations database.
+        if self._journal is None:
+            self._journal = OperationJournal(self.data_dir.parent / 'media_operations.db')
+        return self._journal
 
     def _hash(self, path):
         target = Path(path)
@@ -507,9 +515,10 @@ class MediaUpgradeService:
                 from utils.censor_tags import update_jellyfin_db_tags
 
                 backup = not self._db_backed_up
-                self._db_backed_up = True
                 ok, detail = update_jellyfin_db_tags(self.local_db, row['target'],
                                                      backup=backup, log=log)
+                if ok:
+                    self._db_backed_up = True
                 steps['server'] = 'updated' if ok else 'failed'
                 steps['server_detail'] = detail
                 log(('  ✅ ' if ok else '  ⚠️ ') + f'Jellyfin 数据库标签：{detail}')
@@ -846,8 +855,10 @@ class MediaUpgradeService:
                         raise ValueError('目标视频与升级候选不一致')
                     tag_sync = row.get('tag_sync') or {}
                     _check_sidecars_after_tag_sync(row, tag_sync)
+                    result['local_verified'] = True
                     before = row['server']
                     if before is None:
+                        result['local_only'] = True
                         raise ValueError('未配置服务器，只能确认本地文件与附属文件')
                     if self.server is None:
                         raise ValueError('服务器连接不可用')

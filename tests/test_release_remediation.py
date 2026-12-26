@@ -121,9 +121,13 @@ def test_verification_receipt_rejects_changed_source(tmp_path, monkeypatch):
 def test_release_source_digest_handles_chinese_tracked_filenames(monkeypatch):
     from scripts import verify_release as verify
 
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
-    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.quotepath")
-    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
+    # Scope the option to these real Git commands. On Windows, restoring
+    # an inherited empty GIT_CONFIG_VALUE_0 can delete it from the native
+    # environment and break unrelated Git invocations later in the suite.
+    git = verify._git
+    monkeypatch.setattr(
+        verify, "_git", lambda root, *args: git(root, "-c", "core.quotepath=true", *args)
+    )
     root = Path(__file__).resolve().parents[1]
     assert "docs/版本管理.md" in verify.source_files(root)
     assert len(verify.source_digest(root)) == 64
@@ -151,6 +155,47 @@ def test_build_refuses_names_that_escape_artifact_directory(monkeypatch, name, c
     assert build_release.main() == 1
     assert calls == []
     assert "--name" in capsys.readouterr().out
+
+
+def test_preview_keeps_all_artifacts_in_version_folder(tmp_path, monkeypatch):
+    import zipfile
+    from scripts import build_release as builder, verify_release
+
+    monkeypatch.setattr(builder, "ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["build_release.py", "--side-by-side", "--skip-tests",
+                                      "--verification", "test.json"])
+    monkeypatch.setattr(verify_release, "validate_receipt",
+                        lambda *_: {"commit": "fixture", "source_digest": "synthetic"})
+    version = builder.__version__
+    monkeypatch.setattr(builder, "_read_exe_version", lambda _: {
+        "FileVersion": version, "ProductVersion": version,
+        "FixedFileVersion": version + ".0", "FixedProductVersion": version + ".0",
+    })
+    app = builder.APP_NAME
+    old = tmp_path / "dist"
+    old.mkdir()
+    previous = old / (app + ".exe.sha256")
+    previous.write_bytes(b"prior digest")
+    preview = old / ("v" + version)
+    package = preview / app
+
+    def run(cmd, **kwargs):
+        if "PyInstaller" in cmd:
+            assert Path(cmd[cmd.index("--distpath") + 1]) == preview
+            package.mkdir(parents=True)
+            (package / (app + ".exe")).write_bytes(b"new binary")
+        return 0
+
+    monkeypatch.setattr(builder, "_run", run)
+    assert builder.main() == 0
+    archive = preview / f"{app}-v{version}-win64.zip"
+    assert archive.with_suffix(".zip.sha256").read_text().startswith(builder._sha256(archive))
+    assert (preview / previous.name).read_text().startswith(builder._sha256(package / (app + ".exe")))
+    with zipfile.ZipFile(archive) as z:
+        assert z.read(f"{app}/{app}.exe") == b"new binary"
+    assert builder.main() == 1
+    assert previous.read_bytes() == b"prior digest"
+    assert set(old.iterdir()) == {previous, preview}
 
 
 def test_build_refuses_source_change_after_smoke_before_manifest(tmp_path, monkeypatch):

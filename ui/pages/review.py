@@ -20,7 +20,6 @@ from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
-    QGridLayout,
     QLabel,
     QPushButton,
     QFrame,
@@ -41,7 +40,10 @@ from utils.review_facets import FacetIndex, label_key
 from utils import scoring
 from utils.deck_state import DeckState, ORDER_RANDOM, ORDER_SCORE
 from utils.labels import LabelStore
-from ui.services import analysis_worker, accept_snapshot, after_stopped
+from ui.services import analysis_worker, accept_snapshot, after_stopped, finish_analysis
+from ui.services import continue_analysis, send_library, invalidate_scores, current_collection, library_payload
+from ui.workflow import ActionMenu
+from utils.media_filter import normalized_path, protected_media_paths
 from workers.scorer import AnalyzeWorker, RerankWorker
 
 DEC_TEXT = {
@@ -71,6 +73,7 @@ class NumItem(QTableWidgetItem):
 _NUM_RE = _re_num.compile(r"^[-\d.]+(?:\s*(?:%|MB|GB|TB))?$")
 ROLE_PATH = Qt.UserRole + 1  # 文件路径专用角色（UserRole 留给数值排序）
 ROLE_ITEM_ID = Qt.UserRole + 2  # 身份与路径/排序值分离，重复路径也能安全操作
+CARD_PAGE_SIZE = 24
 
 
 class ReviewPage(QWidget):
@@ -108,6 +111,7 @@ class ReviewPage(QWidget):
         self._ai_suggestions = {}
         self._metadata_facets = set()
         self._filter_index = {}
+        self._protected_paths = set()
         self._facet_index = FacetIndex([])
         self._facet_page_state = {}
         self._facet_tab = 0
@@ -155,6 +159,7 @@ class ReviewPage(QWidget):
 
     def _index_filters(self):
         """Cache searchable metadata once per snapshot, never per keystroke."""
+        self._items_by_id = {it.id: it for it in self.items}
         reasons = {r.item.id: str(getattr(r, "reason", "") or "") for r in self.results}
         self._facet_index = FacetIndex(self.items)
         self._filter_index = {}
@@ -188,6 +193,7 @@ class ReviewPage(QWidget):
         return state.get("selected", set()), state.get("mode", 0)
 
     def _facet_tab_changed(self, index):
+        self._sync_view_button()
         self._save_facet_state()
         self._facet_tab = index
         state = self._facet_page_state.get(index, {})
@@ -210,14 +216,7 @@ class ReviewPage(QWidget):
             ids = {r.item.id for r in self.results if r.decision == scoring.DEC_REVIEW
                    and not r.is_seen and r.item.id not in self.labels and r.item.id not in self._skipped}
             return {sid for sid in ids if self._matches_filters(sid, include_facets=False)}
-        table = (self.tab_like, self.tab_del, self.tab_done, self.ai_suggestions)[self._facet_tab - 1]
-        ids = set()
-        for row in range(table.rowCount()):
-            cell = table.item(row, 0)
-            extra = " ".join(table.item(row, c).text() for c in range(table.columnCount()) if table.item(row, c))
-            if cell and self._matches_filters(cell.data(ROLE_ITEM_ID), extra, include_facets=False):
-                ids.add(cell.data(ROLE_ITEM_ID))
-        return ids
+        return self._active_base_ids
 
     def _refresh_facets(self):
         base_ids = self._base_facet_ids()
@@ -341,15 +340,40 @@ class ReviewPage(QWidget):
             return
         self._save_facet_state()
         parts = []
+        words = label_key(self.filter_text.text()).split()
+        bucket = self.filter_bucket.currentData()
+        self._active_base_ids = set()
+        self._matched_ids = {}
         for page_index, (table, title) in enumerate(((self.tab_like, "可能喜欢"), (self.tab_del, "建议删除"),
                              (self.tab_done, "已打标"), (self.ai_suggestions, "AI建议")), start=1):
             visible = 0
+            wanted, mode = self._page_facets(page_index)
+            active = page_index == self._facet_tab
+            hits = self._matched_ids[page_index] = set()
+            extra_text = getattr(table, "_search_text", {})
             for row in range(table.rowCount()):
                 cell = table.item(row, 0)
-                extra = " ".join(table.item(row, c).text() for c in range(table.columnCount())
-                                 if table.item(row, c))
-                match = bool(cell) and self._matches_filters(cell.data(ROLE_ITEM_ID), extra, page_index=page_index)
-                table.setRowHidden(row, not match)
+                sid = cell.data(ROLE_ITEM_ID) if cell else None
+                indexed = self._filter_index.get(sid)
+                match = bool(cell) and (indexed is not None or not self._filter_index)
+                if match and indexed:
+                    text, category, facets = indexed
+                    match = not bucket or bucket == category
+                    if match and words:
+                        extra = extra_text.get(sid, "")
+                        if table is self.ai_suggestions:
+                            extra = label_key(" ".join(table.item(row, c).text()
+                                for c in range(table.columnCount()) if table.item(row, c)))
+                        match = all(word in text or word in extra for word in words)
+                    if match:
+                        if active:
+                            self._active_base_ids.add(sid)
+                        if wanted:
+                            match = bool(wanted <= facets if mode == 0 else wanted & facets)
+                if match:
+                    hits.add(sid)
+                if table.isRowHidden(row) == match:
+                    table.setRowHidden(row, not match)
                 visible += int(match)
             table.show_empty_state(visible == 0, filtered=table.rowCount() > 0)
             parts.append(f"{title}: {visible} / {table.rowCount()}")
@@ -360,23 +384,79 @@ class ReviewPage(QWidget):
                            for r in self.results)
         parts.insert(0, f"待复核: {len(self.deck_ids)} / {review_total}")
         summary = "筛选后 / 分类总数 ｜ " + " ｜ ".join(parts)
-        self.filter_counts.setText(summary)
+        active = self.main_tabs.currentIndex()
+        if active in (2, 3):
+            self.filter_counts.setText(f"筛选后 / 分类总数　{parts[active]}")
+        else:
+            self.filter_counts.setText(summary)
         self.filter_counts.setToolTip(summary)
+        self._sync_view_button()
         self.filter_toggle.setText(f"标签筛选 ({len(self._metadata_facets)})" if self._metadata_facets else "标签筛选")
         self._refresh_facets()
+        self._sync_adoption_buttons()
         selected_text = "、".join(sorted(self._facet_index.labels.get(key, key[1]) for key in self._metadata_facets))
         self.facet_status.setText(f"已选 {len(self._metadata_facets)} 项 · 上方标签可直接取消"
                                   if self._metadata_facets else "数字=点击后命中数 · 点击可选/取消")
         self.facet_status.setToolTip(selected_text)
-        for key, stack in self._list_stack.items():
-            if stack.currentIndex() == 1:
-                self._rebuild_cards(key)
+        key = self._current_list_key()
+        if key and self._list_stack[key].currentIndex() == 1:
+            self._rebuild_cards(key)
+        self._sync_archive_review()
 
     @staticmethod
     def _selected_item_ids(table):
         return [table.item(row, 0).data(ROLE_ITEM_ID)
                 for row in sorted({index.row() for index in table.selectedIndexes()})
                 if not table.isRowHidden(row) and table.item(row, 0)]
+
+    def continue_from_library(self, payload):
+        return continue_analysis(self, payload, self._on_analyzed)
+
+    def _archive_ids(self):
+        key = self._current_list_key()
+        if key not in ("del", "done"):
+            return [], False
+        table = self.tab_del if key == "del" else self.tab_done
+        # A selection in a hidden table must not affect the visible card list.
+        if self._list_stack[key].currentIndex() == 1:
+            view = self._card_views[key]
+            start = view["start"]
+            ids = [row[-2] for row in view["rows"][start:start + CARD_PAGE_SIZE]]
+            selected = []
+        else:
+            selected = self._selected_item_ids(table)
+            ids = selected or [
+                table.item(row, 0).data(ROLE_ITEM_ID)
+                for row in range(table.rowCount())
+                if not table.isRowHidden(row) and table.item(row, 0)
+            ]
+        if key == "done":
+            eligible = {
+                r.item.id for r in self.results
+                if r.decision == scoring.DEC_DELETE and not r.is_seen and not r.is_junk
+                and self.labels.get(r.item.id) == scoring.LABEL_DELETE
+                and normalized_path(r.item.path) not in self._protected_paths
+            }
+            ids = [sid for sid in ids if sid in eligible]
+        return ids, bool(selected)
+
+    def _sync_archive_review(self):
+        if getattr(self, "_updating_tables", False):
+            return
+        ids, selected = self._archive_ids()
+        self.btn_archive_review.setVisible(
+            bool(ids) and callable(getattr(self.window(), "continue_library", None))
+        )
+        scope = "选中" if selected else "可见"
+        key = self._current_list_key()
+        if key and self._list_stack[key].currentIndex() == 1:
+            scope = "本页"
+        self.btn_archive_review.setText(f"到暂存页审阅{scope}的 {len(ids)} 项")
+
+    def _send_archive_review(self):
+        ids, _selected = self._archive_ids()
+        if ids and not busy(self):
+            send_library(self, "删除暂存", item_ids=ids)
 
     # ── 分析 ──
     def _start(self) -> None:
@@ -396,17 +476,16 @@ class ReviewPage(QWidget):
         self.analyzer.log.connect(self.log.log)
         self.analyzer.progress.connect(self.progress.setValue)
         self.analyzer.finished.connect(self._on_analyzed)
-        start_task(self, self.analyzer)
+        if not start_task(self, self.analyzer):
+            self.btn_analyze.setEnabled(True)
 
     def _on_analyzed(self, data: dict) -> None:
-        accept_snapshot(self, data)
         self.btn_analyze.setEnabled(True)
-        self.progress.setValue(100 if "results" in data else 0)
-        if "error" in data:
-            QMessageBox.warning(self, "错误", str(data["error"]))
+        if not finish_analysis(self, data, "items", "results"):
             return
         self.items = data["items"]
         self.results = data["results"]
+        self.btn_analyze.setText("重新分析")
         self.log.log_success(f"分析完成：{len(self.items)} 部。")
         self._rebuild_deck()
         self._render_counts(data.get("counts"))
@@ -432,17 +511,20 @@ class ReviewPage(QWidget):
         n = len(self._skipped)
         self._skipped.clear()
         self.deck_state.clear_skipped()
+        if self._last_action and self._last_action[1] == "_skip":
+            self._last_action = None
+            self.btn_undo.setEnabled(False)
         if self.results:
-            self._rebuild_deck()
+            self._apply_filters()
+            self._render_counts(self._last_counts)
         self.log.log_success(f"已恢复 {n} 部跳过的作品到队列。")
 
     def _sync_order_ui(self) -> None:
         if not hasattr(self, "_order_btn"):
             return
         random = self._order_mode == ORDER_RANDOM
-        self._order_btn.setText("🔀 随机顺序" if random else "📊 命中度顺序")
-        self._order_btn.setToolTip("点击切换队列展示顺序。随机可避免反复打开时按同一顺序处理。")
-        self._order_label.setText(
+        self._order_btn.setText("改为按命中度排序" if random else "改为随机排序")
+        self._order_btn.setToolTip(
             "当前：随机（每次打开/重排都重新洗牌）"
             if random
             else "当前：命中度升序（先处理不太可能喜欢的）"
@@ -495,6 +577,9 @@ class ReviewPage(QWidget):
         self._render_card(r, idx, len(self.deck_ids))
 
     def _label(self, action: str) -> None:
+        if getattr(self, "_library_generation", None) and not library_payload(self):
+            self._clear_card("分析依据已变化，请重新分析后再打标。")
+            return
         idx = self._current_index()
         if idx < 0:
             return
@@ -512,16 +597,16 @@ class ReviewPage(QWidget):
             self._skipped.add(item_id)
             self.deck_state.add_skipped(item_id)
             self._last_action = (item_id, "_skip")
+            self.btn_undo.setEnabled(True)
             self.log.log_warning(
                 f"跳过(搁置) {item.name[:30]} —— 已记录，不再按原顺序出现；可点「恢复跳过的」再浏览。"
             )
             # 直接从当前队列移除，定位到下一张；若清空则重排
             self.deck_ids.pop(idx)
-            if not self.deck_ids:
-                self._rebuild_deck()
-            else:
+            if self.deck_ids:
                 self.pos = min(self.pos, len(self.deck_ids) - 1)
-                self._show_current()
+            self._apply_filters()
+            self._render_counts(self._last_counts)
             return
         # 记录"当前这张之后的第一张"作为重排后的定位锚点，
         # 避免打标后重排把 pos 归零导致"回到开头 / 跳过的又冒出来"。
@@ -530,10 +615,12 @@ class ReviewPage(QWidget):
         self.labels[item_id] = new
         events.labels_changed.emit()
         self._last_action = (item_id, old)
+        self.btn_undo.setEnabled(True)
         self.log.log_success(f"打标 {item.name[:30]} → {new}")
         self._refresh_after_change()
 
     def _undo(self) -> None:
+        self.btn_undo.setEnabled(False)
         if not self._last_action or self._last_action_context != state_context(self.cfg):
             self._last_action = None
             return
@@ -562,6 +649,9 @@ class ReviewPage(QWidget):
 
     def _refresh_after_change(self) -> None:
         """标签变化后后台重排。连按时不阻塞界面，只标记待重排。"""
+        if getattr(self, "_library_generation", None) and not current_collection(self):
+            self._clear_card("媒体库已更新，请重新分析。")
+            return
         if self.reranker and self.reranker.isRunning():
             self._rerank_pending = True
             return
@@ -724,6 +814,8 @@ class ReviewPage(QWidget):
 
     def _on_score_batch_done(self, data: dict, profile_line: dict | str) -> None:
         self._score_total += data.get("scored", 0)
+        if data.get("scored"):
+            invalidate_scores()
         from ui.services import _snapshot_key
 
         if (
@@ -831,6 +923,9 @@ class ReviewPage(QWidget):
             self.btn_ai_like.setEnabled(True)
         else:
             self.btn_ai_del.setEnabled(True)
+        if data.get("cancelled"):
+            self.log.log_warning("AI 复核已取消。")
+            return
         if data.get("error"):
             self.log.log_error(f"AI 复核失败: {data['error']}")
             QMessageBox.warning(self, "AI 复核失败", str(data["error"]))
@@ -919,6 +1014,11 @@ class ReviewPage(QWidget):
                     self._ai_review_marks.append(item_id)
 
     def _on_review_batch_done(self, data: dict) -> None:
+        if data.get("cancelled"):
+            self.btn_ai_review.setEnabled(True)
+            self._ai_review_pool = []
+            self.log.log_warning("批量预判已取消，未启动后续批次。")
+            return
         if data.get("error"):
             self.btn_ai_review.setEnabled(True)
             QMessageBox.warning(self, "AI 预判中断", data["error"])
@@ -927,9 +1027,6 @@ class ReviewPage(QWidget):
         if self._ai_review_idx < len(self._ai_review_pool):
             self._run_review_batch()
             return
-        # 全部批次完成：写入删除标签并重排
-        for item_id in self._ai_review_marks:
-            pass  # machine predictions remain suggestions until explicit human adoption
         self.btn_ai_review.setEnabled(True)
         n = len(self._ai_review_marks)
         self.log.log_warning(f"AI 预判完成：{n} 部删除建议，请审阅并勾选采纳；尚未改变人工标签。")
@@ -938,7 +1035,6 @@ class ReviewPage(QWidget):
             "AI 批量预判完成",
             f"已处理 {self._ai_review_idx} 批，{n} 部删除建议。\n请在AI建议列表审阅并明确采纳，机器建议不会自动写为人工标签。",
         )
-        self._refresh_after_change()
 
     def _score_fingerprint(self):
         from utils.state_context import score_fingerprint
@@ -986,6 +1082,15 @@ class ReviewPage(QWidget):
             self._index_filters()
         self._apply_filters()
 
+    def _sync_adoption_buttons(self, *_):
+        table = self.ai_suggestions
+        self.btn_adopt.setEnabled(any(
+            not table.isRowHidden(row) and (item := table.item(row, 0)) is not None
+            and item.checkState() == Qt.Checked
+            for row in range(table.rowCount())
+        ))
+        self.btn_undo_ai.setEnabled(bool(getattr(self, "_last_ai_adoption", [])))
+
     def _adopt_ai_suggestions(self):
         if busy(self):
             return
@@ -1023,6 +1128,7 @@ class ReviewPage(QWidget):
             (suggestion["item_id"], self.labels.get(suggestion["item_id"]))
             for suggestion in selected
         ]
+        self._sync_adoption_buttons()
         for suggestion in selected:
             self.store.set(
                 suggestion["item_id"],
@@ -1036,7 +1142,7 @@ class ReviewPage(QWidget):
         if self._adoption_context != state_context(self.cfg):
             self._last_ai_adoption = []
             return
-        if busy(self):
+        if busy(self) or not getattr(self, "_last_ai_adoption", ()):
             return
         for item_id, label in getattr(self, "_last_ai_adoption", []):
             if label is None:
@@ -1044,6 +1150,7 @@ class ReviewPage(QWidget):
             else:
                 self.store.set(item_id, label)
         self._last_ai_adoption = []
+        self._sync_adoption_buttons()
         self._refresh_labels()
         events.labels_changed.emit()
         self._refresh_after_change()
@@ -1098,12 +1205,17 @@ class ReviewPage(QWidget):
 
     def _fill_tables(self) -> None:
         # Normalize restored snapshots too, before scoring evidence and facets.
+        seen = set()
         for it in [*self.items, *(r.item for r in self.results)]:
+            if id(it) in seen:
+                continue
+            seen.add(id(it))
             it.tags = normalize_metadata_labels(it.tags)
             it.genres = normalize_metadata_labels(it.genres)
         self._prepare_evidence()
         self._index_filters()
         self._updating_tables = True
+        self._protected_paths = protected_media_paths(self.items, self.labels)
         like_rows, del_rows, done_rows = [], [], []
 
         for r in self.results:
@@ -1123,7 +1235,8 @@ class ReviewPage(QWidget):
                         it.path,
                     )
                 )
-            elif r.decision == scoring.DEC_DELETE and not r.is_seen and not r.is_junk:
+            elif (r.decision == scoring.DEC_DELETE and not r.is_seen and not r.is_junk
+                  and normalized_path(it.path) not in self._protected_paths):
                 # 排除 Jellyfin 附属文件(theme/缩略图)，它们不是作品，不该进删除建议
                 del_rows.append(
                     (
@@ -1150,14 +1263,15 @@ class ReviewPage(QWidget):
         # 必须先关排序再填充：排序开启时逐行 setItem 会因首列排序移行，导致错位/空白
         table.setSortingEnabled(False)
         table.setRowCount(0)
+        table.setRowCount(len(rows))
         ncols = table.columnCount()
         by_id = {it.id: it for it in self.items}
-        for row in rows:
-            r = table.rowCount()
-            table.insertRow(r)
+        table._search_text = {}
+        for r, row in enumerate(rows):
             item_id = row[-2] if len(row) >= ncols + 2 else None
             source = by_id.get(item_id)
-            metadata = self._feat_summary(source) if source else ""
+            metadata = row[4] if ncols == 5 else self._feat_summary(source) if source else ""
+            table._search_text[item_id] = label_key(" ".join(str(v) if v else "—" for v in row[:ncols]))
             for c in range(ncols):
                 v = row[c] if c < len(row) else ""
                 s = str(v) if str(v) else "—"
@@ -1183,6 +1297,14 @@ class ReviewPage(QWidget):
             return None
         return ("like", "del", "done")[idx - 1]
 
+    def _sync_view_button(self):
+        key = self._current_list_key()
+        self.btn_view.setVisible(bool(key))
+        if key:
+            self.btn_view.setText(
+                "表格视图" if self._list_stack[key].currentIndex() else "卡片视图"
+            )
+
     def _toggle_view(self) -> None:
         key = self._current_list_key()
         if not key:
@@ -1190,28 +1312,53 @@ class ReviewPage(QWidget):
         stack = self._list_stack[key]
         if stack.currentIndex() == 0:
             stack.setCurrentIndex(1)
-            self.btn_view.setText("☰ 表格视图")
+            self.btn_view.setText("表格视图")
             self._rebuild_cards(key)
         else:
             stack.setCurrentIndex(0)
-            self.btn_view.setText("☷ 卡片视图")
+            self.btn_view.setText("卡片视图")
+        self._sync_archive_review()
 
     def _rebuild_cards(self, key: str | None = None) -> None:
         key = key or self._current_list_key()
         if not key:
             return
+        rows = (getattr(self, "_tab_rows", {}) or {}).get(key, []) or []
+        ids = getattr(self, "_matched_ids", {}).get({"like": 1, "del": 2, "done": 3}[key], set())
+        filtered = [row for row in rows if row[-2] in ids]
+        view = self._card_views[key]
+        if view["rows"] != filtered:
+            view["start"] = 0
+        view["rows"] = filtered
+        self._turn_cards(key, "refresh")
+
+    def _turn_cards(self, key, command):
+        view = self._card_views[key]
+        rows = view["rows"]
+        last = max(0, (len(rows) - 1) // CARD_PAGE_SIZE * CARD_PAGE_SIZE)
+        start = view["start"]
+        start = {"first": 0, "back": max(0, start - CARD_PAGE_SIZE),
+                 "forward": min(last, start + CARD_PAGE_SIZE), "last": last}.get(command, start)
+        end = min(len(rows), start + CARD_PAGE_SIZE)
+        view["start"] = start
+        view["pager"].setVisible(len(rows) > CARD_PAGE_SIZE)
+        for name in ("first", "back"):
+            view[name].setEnabled(start > 0)
+        for name in ("forward", "last"):
+            view[name].setEnabled(end < len(rows))
+        view["status"].setText(f"{start + 1}–{end} / {len(rows)}")
         lay = self._list_cardlay[key]
         self._clear_layout(lay)
-        rows = (getattr(self, "_tab_rows", {}) or {}).get(key, []) or []
-        rows = [row for row in rows if self._matches_filters(row[-2], " ".join(map(str, row)), page_index={"like": 1, "del": 2, "done": 3}[key])]
         if not rows:
             lbl = QLabel("当前分类无数据。")
             lbl.setProperty("cssClass", "text-muted")
             lay.addWidget(lbl)
         else:
-            for row in rows:
+            for row in rows[start:end]:
                 lay.addWidget(self._make_result_card(row))
         lay.addStretch()
+        view["scroll"].verticalScrollBar().setValue(0)
+        self._sync_archive_review()
 
     def _make_result_card(self, row: tuple) -> QFrame:
         card = QFrame()
@@ -1238,7 +1385,7 @@ class ReviewPage(QWidget):
         detail.setWordWrap(True)
         lay.addWidget(detail)
         item_id = row[-2]
-        source = next((it for it in self.items if it.id == item_id), None)
+        source = self._items_by_id.get(item_id)
         if source:
             metadata = QLabel(self._feat_summary(source))
             metadata.setWordWrap(True)
@@ -1271,6 +1418,7 @@ class ReviewPage(QWidget):
             it = lay.takeAt(0)
             w = it.widget()
             if w is not None:
+                w.hide()
                 w.deleteLater()
                 continue
             sub = it.layout()
@@ -1279,25 +1427,37 @@ class ReviewPage(QWidget):
                 ReviewPage._clear_layout(sub)
 
     def _clear_card(self, text: str = "点击「开始分析」加载全库评分…") -> None:
+        self.decisions.hide()
         self._clear_layout(self.card_lay)
         lbl = QLabel(text)
         lbl.setWordWrap(True)
         self.card_lay.addWidget(lbl)
 
     def _render_card(self, r, idx: int, total: int) -> None:
+        self.decisions.show()
+        self.card_scroll.verticalScrollBar().setValue(0)
         self._clear_layout(self.card_lay)
         it = r.item
         muted = theme.color("text_muted")
         txt = theme.color("text_primary")
 
-        pos = QLabel(f"待复核 第 {idx + 1} / {total} 部 · 剩余 {total - idx - 1}")
+        pos = QLabel(f"待复核　{idx + 1} / {total}　·　剩余 {total - idx - 1} 部")
         pos.setStyleSheet(f"font-size:12px; color:{muted};")
-        self.card_lay.addWidget(pos)
+        card_header = QHBoxLayout()
+        card_header.addWidget(pos, 1)
+        self.play_button = QPushButton("播放　Enter")
+        self.play_button.clicked.connect(self._play_current)
+        self.folder_button = QPushButton("打开文件位置　空格")
+        self.folder_button.clicked.connect(self._open_current_folder)
+        self.file_menu = ActionMenu("文件", (self.play_button, self.folder_button))
+        self.file_menu.setEnabled(bool(it.path))
+        card_header.addWidget(self.file_menu)
+        self.card_lay.addLayout(card_header)
 
         # 左侧封面 + 右侧信息
         body = QHBoxLayout()
         body.setSpacing(14)
-        cover = CoverThumb(size=140)
+        cover = CoverThumb(size=112)
         cover.set_cover(it.cover)
         body.addWidget(cover, 0, Qt.AlignTop)
         detail = QVBoxLayout()
@@ -1338,63 +1498,19 @@ class ReviewPage(QWidget):
             detail.addWidget(bar_label)
         else:
             pct = int(r.s_content * 100)
-            bar_label = QLabel(f"命中度（内容跟你喜欢的有多像）: {pct}%")
-            bar_label.setWordWrap(True)
-            bar_label.setStyleSheet(f"color:{txt};")
-            detail.addWidget(bar_label)
             bar = QProgressBar()
+            bar.setFormat("命中度 %p%")
             bar.setRange(0, 100)
             bar.setValue(pct)
             detail.addWidget(bar)
 
-        col = theme.color(DEC_COLOR_KEY.get(r.decision, "text_secondary"))
         reason = QLabel(f"依据：{self._reason_details(r)}")
         reason.setStyleSheet(f"font-size:12px; color:{theme.color('text_muted')};")
         reason.setWordWrap(True)
         detail.addWidget(reason)
 
-        # 系统建议提示（更新为纯鼠标友好文案）
-        sug = QLabel("系统建议: 待复核 — 你来定（点下方按钮 或 用 →/← 键）")
-        sug.setWordWrap(True)
-        sug.setStyleSheet(f"font-size:14px; font-weight:bold; color:{col};")
-        detail.addWidget(sug)
-
         body.addLayout(detail, 1)
         self.card_lay.addLayout(body)
-
-        # 纯鼠标操作按钮排（解决"只能快捷键"的痛点，避免强迫键盘操作）
-        btns = QGridLayout()
-        btns.setSpacing(10)
-        btn_like = QPushButton("👍 喜欢/保留 (→)")
-        btn_like.setProperty("cssClass", "success")
-        btn_like.setMinimumHeight(38)
-        btn_like.clicked.connect(lambda: self._label("keep"))
-        btns.addWidget(btn_like, 0, 0)
-        btn_protect = QPushButton("仅保留（不计喜好）")
-        btn_protect.clicked.connect(lambda: self._label("protect"))
-        btns.addWidget(btn_protect, 0, 1)
-
-        btn_del = QPushButton("👎 不喜欢/建议删 (←)")
-        btn_del.setProperty("cssClass", "danger")
-        btn_del.setMinimumHeight(38)
-        btn_del.clicked.connect(lambda: self._label("delete"))
-        btns.addWidget(btn_del, 1, 0)
-
-        btn_skip = QPushButton("⏭ 跳过待定 (↓)")
-        btn_skip.setMinimumHeight(38)
-        btn_skip.clicked.connect(lambda: self._label("skip"))
-        btns.addWidget(btn_skip, 1, 1)
-
-        btn_undo = QPushButton("↩ 撤销 (Ctrl+Z)")
-        btn_undo.setMinimumHeight(38)
-        btn_undo.clicked.connect(self._undo)
-        btns.addWidget(btn_undo, 2, 0, 1, 2)
-
-        self.card_lay.addLayout(btns)
-
-        play = QPushButton("▶ 直接播放/预览 (Enter)")
-        play.clicked.connect(self._play_current)
-        self.card_lay.addWidget(play)
 
     def _play_current(self) -> None:
         idx = self._current_index()
@@ -1406,6 +1522,7 @@ class ReviewPage(QWidget):
             os.startfile(item.path)  # 用系统默认播放器打开
 
     def _render_counts(self, counts: dict | None) -> None:
+        self._restore_skipped_btn.setEnabled(bool(self._skipped))
         if counts:
             self._last_counts = counts
         else:
@@ -1473,11 +1590,26 @@ class ReviewPage(QWidget):
         if item.path and os.path.exists(item.path):
             subprocess.Popen(f'explorer /select,"{os.path.normpath(item.path)}"')
 
+    def _close_auxiliary_windows(self):
+        self.log_dialog.close()
+        for button in self.findChildren(ActionMenu):
+            button.menu().close()
+
+    def hideEvent(self, event):
+        self._close_auxiliary_windows()
+        super().hideEvent(event)
+
     def shutdown(self) -> None:
+        self._close_auxiliary_windows()
         stop_page(self)
 
     def on_context_changed(self):
         self._last_action = None
+        self.btn_analyze.setText("开始分析")
+        self.btn_undo.setEnabled(False)
+        self._last_counts = None
+        self._render_counts(None)
+        self.progress.setValue(0)
         self._last_ai_adoption = []
         self._ai_suggestions = {}
         self._ai_review_marks = []

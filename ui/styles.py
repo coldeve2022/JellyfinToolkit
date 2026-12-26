@@ -12,17 +12,17 @@ from __future__ import annotations
 from ui import theme
 from utils.fonts import mono_family, ui_family
 
-SIDEBAR_WIDTH = 220
+SIDEBAR_WIDTH = 218
 
 
 def font_family() -> str:
     """界面正文字体族（每次调用重新探测，Qt 就绪前后结果可能不同）。"""
-    return f"{ui_family()}, sans-serif"
+    return f'"{ui_family()}", sans-serif'
 
 
 def font_mono() -> str:
     """等宽字体族。"""
-    return f"{mono_family()}, monospace"
+    return f'"{mono_family()}", monospace'
 
 
 def build_stylesheet(theme_name: str | None = None) -> str:
@@ -55,37 +55,67 @@ def build_stylesheet(theme_name: str | None = None) -> str:
     logo_color = t["logo_color"]
     selection_text = t["selection_text"]
 
+    glass = (
+        f"qlineargradient(x1:0, y1:0, x2:0.32, y2:1, stop:0 {t['glass_top']}, "
+        f"stop:0.62 {bg_card}, stop:1 {bg_card})"
+    )
+
     return f"""
     QWidget {{
-        font-family: "{font_family()}";
+        font-family: {font_family()};
         font-size: 13px;
         color: {text_primary};
+        selection-background-color: {accent_dark};
+        selection-color: #FFFFFF;
+    }}
+    QMainWindow, QDialog, QStatusBar, #workspace {{
         background-color: {bg_dark};
     }}
-
-    QMainWindow {{ background-color: {bg_dark}; }}
-
-    /* ── 侧边栏 ── */
-    #sidebar {{ background-color: {bg_darkest}; }}
-    #navigation-scroll, #navigation-scroll QWidget {{ background-color: {bg_darkest}; }}
-    QLabel[cssClass="nav-group"] {{ color: {text_secondary}; padding: 8px 14px 2px; font-size: 11px; }}
-    #fixed-action-footer {{ background-color: {bg_card}; border-top: 1px solid {border}; }}
-    #logo {{
-        color: {logo_color};
-        font-size: 16px;
-        font-weight: bold;
-        padding: 12px 16px;
+    QScrollArea, QScrollArea > QWidget > QWidget, QScrollArea > QWidget {{
+        background: transparent;
     }}
-    #version-label {{ color: {text_muted}; font-size: 11px; }}
-    #sidebar-sep {{ color: {text_muted}; }}
+    QStatusBar {{ color: {text_secondary}; border-top: 1px solid {border}; }}
+    QStatusBar::item {{ border: none; }}
+    #data-profile-button {{ padding: 2px 12px; margin: 3px; border-radius: 8px; }}
+    #sidebar {{
+        background: qlineargradient(x1:0,y1:0,x2:0.68,y2:1,
+            stop:0 {t["rail_top"]}, stop:0.55 {bg_darkest}, stop:1 {t["rail_bottom"]});
+        border: 1px solid {border}; border-top-color: {t["glass_edge"]};
+        border-radius: 18px;
+    }}
+    #navigation-scroll, #navigation-scroll > QWidget, #nav-content {{
+        background: transparent; border: none;
+    }}
+    #navigation-scroll QScrollBar:vertical {{ width: 5px; background: transparent; }}
+    #navigation-scroll QScrollBar::handle:vertical {{ border-radius: 2px; }}
+    #nav-search {{ padding: 6px 10px; border-radius: 11px; }}
+    #back-button {{ background: {bg_card}; border: 1px solid {border}; border-radius: 10px; }}
+    #back-button:hover, #back-button:focus {{ border-color: {accent}; background: {bg_hover}; }}
+    QToolButton[cssClass="nav-group"] {{
+        color: {text_secondary}; padding: 5px 4px 2px; font-size: 12px;
+        background: transparent; border: 1px solid transparent; border-radius: 8px;
+        font-weight: 600;
+    }}
+    QToolButton[cssClass="nav-group"]:hover {{ background: {bg_hover}; }}
+    QToolButton[cssClass="nav-group"]:focus {{ border-color: {accent}; }}
+    #fixed-action-footer, #scope-bar, #task-summary-card {{
+        background: {glass};
+        border: 1px solid {border}; border-top-color: {t["glass_edge"]};
+        border-radius: 14px;
+    }}
+    QLabel[cssClass="task-metrics"] {{ font-size: 16px; font-weight: 600; }}
+    #tool-notice {{ color: {warning}; padding: 2px 12px; margin: 3px; }}
+    #logo {{ color: {logo_color}; font-size: 16px; font-weight: bold; }}
+    #version-label {{ color: {text_secondary}; font-size: 11px; }}
+    #sidebar-sep {{ background: {border}; border: none; max-height: 1px; }}
 
     /* ── 按钮（统一高度，保证视觉 token 一致）── */
     QPushButton {{
         background-color: {bg_hover};
         border: 1px solid {border};
-        border-radius: 6px;
-        padding: 8px 18px;
-        min-height: 22px;
+        border-radius: 9px;
+        padding: 5px 12px;
+        min-height: 21px;
         color: {text_primary};
         font-weight: 500;
     }}
@@ -99,21 +129,22 @@ def build_stylesheet(theme_name: str | None = None) -> str:
     }}
 
     QPushButton[cssClass="accent"] {{
-        background-color: {accent};
+        background: qlineargradient(x1:0, y1:0, x2:0.82, y2:1,
+                    stop:0 {accent}, stop:1 {accent_hover});
         color: {selection_text};
         border: none;
         font-weight: bold;
     }}
-    QPushButton[cssClass="accent"]:hover {{ background-color: {accent_hover};
+    QPushButton[cssClass="accent"]:hover {{ background: {accent_hover};
                                             color: {selection_text}; }}
     QPushButton[cssClass="accent"]:disabled {{
-        background-color: {bg_hover};
+        background: {bg_hover};
         color: {text_muted};
     }}
 
     QPushButton[cssClass="danger"] {{
         background-color: {danger};
-        color: #FFFFFF;
+        color: {selection_text};
         border: none;
     }}
     QPushButton[cssClass="danger"]:hover {{ background-color: {danger}; }}
@@ -124,7 +155,7 @@ def build_stylesheet(theme_name: str | None = None) -> str:
 
     QPushButton[cssClass="success"] {{
         background-color: {success};
-        color: #FFFFFF;
+        color: {selection_text};
         border: none;
         font-weight: bold;
     }}
@@ -134,25 +165,52 @@ def build_stylesheet(theme_name: str | None = None) -> str:
         color: {text_muted};
     }}
 
+    QPushButton[cssClass="accent"]:pressed, QPushButton[cssClass="danger"]:pressed,
+    QPushButton[cssClass="success"]:pressed {{ background: {bg_hover}; color: {text_primary}; }}
+    QPushButton:focus, QToolButton:focus, QCheckBox:focus, QRadioButton:focus,
+    QTabBar::tab:focus {{ border: 2px solid {accent}; }}
+    QPushButton[cssClass="accent"]:focus, QPushButton[cssClass="danger"]:focus,
+    QPushButton[cssClass="success"]:focus {{ border: 2px solid {text_primary}; }}
+
     /* ── 标签 ── */
     QLabel {{ color: {text_primary}; background: transparent; }}
 
     QLabel[cssClass="page-title"] {{
-        font-size: 18px;
+        font-size: 21px;
         font-weight: bold;
         color: {title_color};
         padding-bottom: 4px;
     }}
     QLabel[cssClass="subtitle"] {{ color: {text_secondary}; font-size: 12px; }}
+    QLabel[cssClass="section-title"] {{ font-size: 15px; font-weight: 600; color: {title_color}; }}
+    QPushButton[cssClass="text-action"] {{
+        border: 1px solid transparent; background: transparent; color: {text_secondary};
+    }}
+    QPushButton[cssClass="text-action"]:hover, QPushButton[cssClass="text-action"]:focus {{
+        background: {bg_hover}; color: {text_primary}; border-color: {border};
+    }}
+    QPushButton[cssClass="action-menu"] {{
+        background: {glass}; border-radius: 11px;
+    }}
+    QPushButton[cssClass="input-files"] {{
+        border-top-right-radius: 0; border-bottom-right-radius: 0;
+    }}
+    QPushButton[cssClass="input-folders"] {{
+        border-top-left-radius: 0; border-bottom-left-radius: 0; border-left-width: 0;
+    }}
+    #fixed-action-footer QPushButton[cssClass="accent"] {{
+        min-width: 94px; padding: 6px 16px; border-radius: 12px;
+    }}
+    #settings-feedback {{ font-size: 13px; color: {text_secondary}; }}
     QLabel[cssClass="muted-label"] {{ color: {text_secondary}; }}
     /* 库范围未选定时的常驻提示：必须一眼看到，不能只是一行灰字 */
-    QLabel#scope-summary[scopeWarning="true"] {{ color: {danger}; font-weight: 600; }}
+    QLabel#scope-summary[scopeWarning="true"] {{ color: {warning}; font-weight: 600; }}
 
     QLabel[cssClass="info-card"] {{
-        background-color: {bg_card};
-        border: 2px dashed {border};
+        background: {glass};
+        border: 1px solid {border};
         border-radius: 10px;
-        padding: 16px;
+        padding: 11px 14px;
         color: {text_secondary};
         font-size: 13px;
     }}
@@ -162,45 +220,45 @@ def build_stylesheet(theme_name: str | None = None) -> str:
         padding: 8px;
         background-color: {bg_input};
         border: 1px solid {border};
-        border-radius: 6px;
+        border-radius: 9px;
     }}
 
     /* ── 输入框 ── */
     QLineEdit, QSpinBox, QDoubleSpinBox {{
         background-color: {bg_input};
         border: 1px solid {border};
-        border-radius: 6px;
-        padding: 7px 12px;
+        border-radius: 9px;
+        padding: 6px 10px;
         color: {text_primary};
         selection-background-color: {accent};
     }}
-    QLineEdit:focus, QSpinBox:focus {{ border-color: {accent}; }}
+    QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QAbstractItemView:focus {{ border-color: {accent}; }}
 
     /* ── 列表/表格 ── */
-    QListWidget, QTableWidget {{
+    QListView, QTableView, QTreeView {{
         background-color: {bg_input};
         border: 1px solid {border};
-        border-radius: 6px;
+        border-radius: 9px;
         gridline-color: {border};
-        outline: none;
+        alternate-background-color: {bg_card};
         color: {text_primary};
     }}
-    QListWidget::item, QTableWidget::item {{
-        padding: 6px 10px;
+    QListWidget::item, QTableView::item {{
+        padding: 3px 6px;
         border-bottom: 1px solid {border};
         color: {text_primary};
     }}
-    QListWidget::item:selected, QTableWidget::item:selected {{
+    QListView::item:selected, QTableView::item:selected, QTreeView::item:selected {{
         background-color: {accent_dark};
         color: #FFFFFF;
     }}
-    QListWidget::item:hover, QTableWidget::item:hover {{
+    QListView::item:hover:!selected, QTableView::item:hover:!selected, QTreeView::item:hover:!selected {{
         background-color: {bg_hover};
     }}
-    QTableWidget QHeaderView::section {{
+    QHeaderView::section {{
         background-color: {bg_card};
-        border: 1px solid {border};
-        padding: 6px 10px;
+        border: none; border-right: 1px solid {border}; border-bottom: 1px solid {border};
+        padding: 6px 8px;
         font-weight: bold;
         color: {text_secondary};
     }}
@@ -209,26 +267,26 @@ def build_stylesheet(theme_name: str | None = None) -> str:
     QTextEdit, QPlainTextEdit {{
         background-color: {bg_input};
         border: 1px solid {border};
-        border-radius: 6px;
+        border-radius: 9px;
         padding: 8px;
         color: {text_primary};
-        font-family: "{font_mono()}";
+        font-family: {font_mono()};
         font-size: 12px;
     }}
-    QTextEdit:focus {{ border-color: {accent}; }}
+    QTextEdit:focus, QPlainTextEdit:focus {{ border-color: {accent}; }}
 
     /* ── 进度条 ── */
     QProgressBar {{
         background-color: {bg_input};
         border: 1px solid {border};
-        border-radius: 6px;
+        border-radius: 9px;
         height: 18px;
         text-align: center;
         color: {text_primary};
     }}
     QProgressBar::chunk {{
-        background-color: {accent};
-        border-radius: 5px;
+        background: {t["progress"]};
+        border-radius: 7px;
     }}
 
     /* ── 滚动条 ── */
@@ -238,37 +296,35 @@ def build_stylesheet(theme_name: str | None = None) -> str:
         border-radius: 5px;
     }}
     QScrollBar::handle:vertical {{
-        background: {bg_hover};
+        background: {t["scroll_thumb"]};
         border-radius: 5px;
         min-height: 30px;
     }}
-    QScrollBar::handle:vertical:hover {{ background: #4A5568; }}
+    QScrollBar::handle:vertical:hover {{ background: {accent}; }}
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}
+    QScrollBar:horizontal {{ height: 10px; background: {bg_dark}; border-radius: 5px; }}
+    QScrollBar::handle:horizontal {{
+        background: {t["scroll_thumb"]}; border-radius: 5px; min-width: 30px;
+    }}
+    QScrollBar::handle:horizontal:hover {{ background: {accent}; }}
+    QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0px; }}
+    QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 
     /* ── 复选框 ── */
     QCheckBox {{ spacing: 8px; color: {text_primary}; }}
-    QCheckBox::indicator {{
-        width: 18px;
-        height: 18px;
-        border: 2px solid {border};
-        border-radius: 4px;
-        background-color: {bg_input};
-    }}
-    QCheckBox::indicator:checked {{
-        background-color: {accent};
-        border-color: {accent};
-    }}
+    /* 保留原生勾选标记和半选状态，配色交给窗口调色板。 */
+    QCheckBox::indicator {{ width: 16px; height: 16px; }}
 
     /* ── 选项卡 ── */
     QTabWidget::pane {{
         border: 1px solid {border};
         background: {bg_dark};
-        border-radius: 6px;
+        border-radius: 9px;
     }}
     QTabBar::tab {{
         background: {bg_card};
         border: 1px solid {border};
-        padding: 8px 20px;
+        padding: 7px 13px;
         margin-right: 2px;
         border-top-left-radius: 6px;
         border-top-right-radius: 6px;
@@ -280,13 +336,15 @@ def build_stylesheet(theme_name: str | None = None) -> str:
         color: {text_primary};
     }}
     QTabBar::tab:hover {{ background: {bg_hover}; }}
+    #glass-tabs::tab {{ padding: 7px 10px; border: none; }}
 
     /* ── 分组框 ── */
     QGroupBox {{
         border: 1px solid {border};
-        border-radius: 8px;
-        margin-top: 12px;
-        padding-top: 16px;
+        border-radius: 13px;
+        background: {glass};
+        margin-top: 11px;
+        padding: 15px 5px 5px;
         font-weight: bold;
         color: {text_primary};
     }}
@@ -301,8 +359,8 @@ def build_stylesheet(theme_name: str | None = None) -> str:
     QComboBox {{
         background-color: {bg_input};
         border: 1px solid {border};
-        border-radius: 6px;
-        padding: 7px 12px;
+        border-radius: 9px;
+        padding: 6px 10px;
         color: {text_primary};
     }}
     QComboBox:focus {{ border-color: {accent}; }}
@@ -327,7 +385,7 @@ def build_stylesheet(theme_name: str | None = None) -> str:
     QMenu {{
         background-color: {bg_card};
         border: 1px solid {border};
-        border-radius: 6px;
+        border-radius: 9px;
         padding: 4px;
         color: {text_primary};
     }}
@@ -336,14 +394,14 @@ def build_stylesheet(theme_name: str | None = None) -> str:
 
     /* ── 卡片 / 指标 / 条形图 / 步骤点（随主题切换） ── */
     QFrame[cssClass="panel-card"] {{
-        background-color: {bg_card};
-        border: 1px solid {border};
-        border-radius: 12px;
+        background: {glass};
+        border: 1px solid {border}; border-top-color: {t["glass_edge"]};
+        border-radius: 17px;
     }}
     QFrame[cssClass="metric-card"] {{
-        background-color: {bg_card};
-        border: 1px solid {border};
-        border-radius: 10px;
+        background: {glass};
+        border: 1px solid {border}; border-top-color: {t["glass_edge"]};
+        border-radius: 13px;
     }}
     QLabel[cssClass="metric-value"] {{
         font-size: 22px; font-weight: bold; color: {accent};
@@ -358,8 +416,27 @@ def build_stylesheet(theme_name: str | None = None) -> str:
     QLabel[cssClass="text-danger"] {{ color: {danger}; }}
     QLabel[cssClass="text-warning"] {{ color: {warning}; }}
     QLabel[cssClass="text-muted"] {{ color: {text_secondary}; }}
-    QLabel[cssClass="step-dot"] {{ font-size: 12px; color: {text_secondary}; }}
-    QLabel[cssClass="step-dot-active"] {{ font-size: 12px; color: {accent}; }}
+    QLabel[cssClass="guide-body"] {{ font-size: 14px; color: {text_secondary}; }}
+    #guide-title {{ font-size: 25px; font-weight: 700; color: {title_color}; }}
+    #guide-surface {{
+        border-radius: 22px;
+        background: qlineargradient(x1:0,y1:0.7,x2:1,y2:0,
+            stop:0 {t["glass_top"]},stop:.54 {bg_card}, stop:1 {t["rail_top"]});
+    }}
+    QPushButton[cssClass="disclosure"] {{
+        text-align: left; padding: 7px 13px; background: {glass};
+        border-radius: 11px; color: {text_secondary};
+    }}
+    QPushButton[cssClass="disclosure"]:checked {{
+        border-color: {accent}; color: {accent};
+    }}
+    QPushButton[cssClass="step-button"] {{
+        padding: 4px; min-width: 22px; border-radius: 15px;
+        background: transparent; color: {text_secondary};
+    }}
+    QPushButton[cssClass="step-button"]:checked {{
+        border-color: {accent}; color: {selection_text}; background: {accent};
+    }}
     QFrame#barRow {{ background: transparent; }}
     QLabel#barLabel {{ color: {text_primary}; font-weight: 500; }}
     QLabel#barValue {{ color: {text_secondary}; }}

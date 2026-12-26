@@ -299,10 +299,13 @@ def dedup_loser_ids(items: list[Item], labels: Optional[dict] = None) -> set[str
     losers: set[str] = set()
     for _num, grp in _dedup_groups_raw(items):
         losers |= group_losers(grp, labels)
+    if not losers:
+        return set()
     protected = {entity_key(it.path) for it in items
                  if (labels or {}).get(it.id) in POSITIVE_LABELS or sample_weight(it) > 0}
-    return {iid for iid in losers
-            if not any(it.id == iid and entity_key(it.path) in protected for it in items)}
+    if protected:
+        losers -= {it.id for it in items if it.id in losers and entity_key(it.path) in protected}
+    return losers
 
 
 def _dedup_membership(item):
@@ -361,12 +364,14 @@ def dedup_groups(items: list[Item], labels: Optional[dict] = None) -> list[dict]
     protected = {entity_key(it.path) for it in items
                  if (labels or {}).get(it.id) in POSITIVE_LABELS or sample_weight(it) > 0}
     for num, grp in _dedup_groups_raw(items):
+        losers = group_losers(grp, labels)
+        if protected:
+            losers -= {it.id for it in grp if it.id in losers and entity_key(it.path) in protected}
         out.append({
             "num": num,
             "group_id": _dedup_group_id(num, grp),
             "items": grp,
-            "losers": {iid for iid in group_losers(grp, labels)
-                       if not any(it.id == iid and entity_key(it.path) in protected for it in grp)},
+            "losers": losers,
             "all_cd": all(i.is_cd for i in grp),
         })
     return out

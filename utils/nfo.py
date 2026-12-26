@@ -132,25 +132,71 @@ def safe_rename(old_path: str, new_path: str) -> None:
         raise OSError(result["error"])
 
 
-def preview_nfo_fixes(directories, should_stop=None):
+def _small_directory(directory, stopped):
+    """Stream the directory once, rejecting nested or large listings as a unit."""
+    from utils.video_preflight import ManualPreview, local_input
+
+    if not local_input(directory):
+        raise ManualPreview("网络或链接目录请手动预览")
+    files = []
+    with os.scandir(directory) as entries:
+        for number, entry in enumerate(entries, 1):
+            if stopped():
+                return
+            if number > 256:
+                raise ManualPreview("超过自动预览上限（256 项）")
+            if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                raise ManualPreview("目录包含子目录或特殊文件")
+            files.append(entry.name)
+    yield directory, [], files
+
+
+def preview_nfo_fixes(directories, should_stop=None, *, subtitle_exts=None, automatic=False):
     from utils.file_ops import file_hash
+    from utils.media_types import is_sidecar, is_cover, is_subtitle
+    from utils.video_preflight import ManualPreview
+    from time import monotonic
+
+    deadline = monotonic() + 4
+    remaining = 16 * 1024 * 1024
+
+    def stop():
+        if should_stop and should_stop():
+            return True
+        if automatic and monotonic() > deadline:
+            raise ManualPreview("自动预览超过 4 秒")
+        return False
+
+    def scan_failed(error):
+        raise error  # An incomplete walk cannot be approved as a complete plan.
+
+    def protected(name):
+        return name.casefold() in {"quarantine", "media-backups", "_merged_originals"} or (
+            name.casefold().startswith(".toolkit-")
+        )
 
     plan = []
     seen = set()
     for directory in directories:
-        for root, dirs, files in os.walk(directory):
-            dirs[:] = [
-                d
-                for d in dirs
-                if d not in {"quarantine", "media-backups", "_merged_originals"}
-                and not d.startswith(".toolkit-")
-            ]
+        if any(protected(part) for part in Path(directory).parts):
+            continue
+        walk = _small_directory(directory, stop) if automatic else os.walk(directory, onerror=scan_failed)
+        for root, dirs, files in walk:
+            if stop():
+                return plan
+            dirs[:] = [d for d in dirs if not protected(d)]
             for name in files:
-                if should_stop and should_stop():
+                if stop():
                     return plan
+                if not (is_sidecar(name) or is_cover(name) or is_subtitle(name, subtitle_exts)):
+                    continue
                 source = Path(root) / name
                 if source.is_symlink() or str(source) in seen:
                     continue
+                if automatic:
+                    remaining -= source.stat().st_size
+                    if remaining < 0:
+                        raise ManualPreview("关联文件总量超过 16 MiB")
                 seen.add(str(source))
                 target = source.with_name(nfo_new_filename(name) or name)
                 content = (
@@ -168,6 +214,8 @@ def preview_nfo_fixes(directories, should_stop=None):
                         status="conflict" if target != source and target.exists() else "ready",
                     )
                 )
+    if automatic:
+        stop()
     return plan
 
 
