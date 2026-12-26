@@ -49,13 +49,27 @@ def test_real_command_path_has_only_supported_options_and_measured_stages(qapp, 
         "准备字幕", "运行识别引擎", "校验字幕", "清理字幕", "安装字幕",
     ]
     assert len({event["item_started"] for event in updates[:-1]}) == 1
+    # Use the middle of the second for a real clock. With an arbitrary
+    # monotonic origin (e.g. 65.0000002), (start + 65) - start can be < 65.
     assert "00:01:05" in task_item_timing(
-        {"scan": updates[1], "status": "running"}, now=updates[0]["item_started"] + 65,
+        {"scan": updates[1], "status": "running"}, now=updates[0]["item_started"] + 65.5,
     )
     assert updates[-1]["completed"] == 1
     assert all(source.with_suffix(ext).is_file() for ext in (".srt", ".vtt"))
     assert not whisper_tool.skipped_arguments({"model": "small"}, options)
     assert not list(source.parent.glob(".toolkit-infer-*"))
+
+
+@pytest.mark.parametrize("now, expected", [
+    (192.999, "00:01:04"),
+    (193.0, "00:01:05"),
+    (193.999, "00:01:05"),
+    (194.0, "00:01:06"),
+])
+def test_engine_time_at_second_boundaries(now, expected):
+    record = {"scan": {"item_started": 128.0, "current": 1, "phase": "运行识别引擎"},
+              "status": "running"}
+    assert task_item_timing(record, now=now) == f"运行识别引擎 · 本项已用 {expected}"
 
 
 @pytest.mark.parametrize("new_content", [None, "", "WEBVTT\n\ninvalid"])
