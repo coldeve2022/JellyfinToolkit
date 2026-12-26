@@ -5,9 +5,16 @@ import json
 import pytest
 
 
-def service(tmp_path, server=None):
+def service(tmp_path, server=None, sync_tags=False):
+    """标签同步默认关掉：这一组用例守的是"替换不动附属文件"，
+
+    打开后 NFO 会被按计划改写（那是另一组用例 test_media_upgrade_tag_sync 的事）。
+    """
     from utils.media_upgrade import MediaUpgradeService
-    return MediaUpgradeService(SimpleNamespace(jellyfin_server='', jellyfin_api_key=''), tmp_path / 'private', server=server)
+    return MediaUpgradeService(
+        SimpleNamespace(jellyfin_server='', jellyfin_api_key='',
+                        sync_uncensored_tags=sync_tags),
+        tmp_path / 'private', server=server)
 
 
 def pair(tmp_path):
@@ -30,6 +37,27 @@ def test_preview_identifier_pair_and_snapshot_never_write_media(tmp_path):
     assert saved['rows'][0]['source_identity']['sha256']
     assert old.read_bytes() == b'old video' and new.exists()
     assert 'api_key' not in Path(prepared['snapshot_path']).read_text(encoding='utf-8')
+
+
+def test_fast_preview_defers_full_hashes_until_prepare(tmp_path, monkeypatch):
+    from utils import media_upgrade
+
+    old, new = pair(tmp_path)
+    reads = []
+    real_hash = media_upgrade.file_hash
+
+    def count(path):
+        reads.append(Path(path))
+        return real_hash(path)
+
+    monkeypatch.setattr(media_upgrade, 'file_hash', count)
+    svc = service(tmp_path)
+    plan = svc.preview([new], [old], hash_files=False)
+    assert plan['rows'][0]['status'] == 'ready'
+    assert not reads
+    prepared = svc.prepare(plan)
+    assert prepared['rows'][0]['source_hash'] == real_hash(new)
+    assert reads.count(old) == reads.count(new) == 1
 
 
 def test_ambiguity_needs_choice_and_container_change_needs_convert(tmp_path):
@@ -71,6 +99,73 @@ class Server:
     def refresh(self, item_id):
         self.refreshes.append(item_id)
         return {'queued': True}
+
+
+def test_remux_conflicts_are_detected_and_committed_bytes_are_verifiable(tmp_path, monkeypatch):
+    old, new = pair(tmp_path)
+    candidate = new.with_suffix('.mkv')
+    new.rename(candidate)
+    other = candidate.with_name('ABC-123 alternative.mkv')
+    other.write_bytes(b'alternative')
+    server = Server(old)
+    svc = service(tmp_path, server)
+    assert [row['status'] for row in svc.preview([candidate, other], [old])['rows']] == [
+        'conflict', 'conflict']
+
+    def remux(source, suffix, *, log):
+        temp = tmp_path / ('remuxed' + suffix)
+        temp.write_bytes(b'converted bytes')
+        return str(temp)
+
+    monkeypatch.setattr('utils.media_upgrade.transcode_container', remux)
+    prepared = svc.prepare(svc.preview([candidate], [old]))
+    result = svc.execute(prepared, validator=lambda path: True)
+    assert result['needs_attention'] == 1
+    assert old.read_bytes() == b'converted bytes'
+    assert candidate.exists()
+    reopened = service(tmp_path, server)
+    verified = reopened.verify(prepared)
+    assert verified['rows'][0]['status'] == 'verified'
+    assert Path(verified['report_path']).is_file()
+    assert json.loads(Path(result['report_path']).read_text(encoding='utf-8'))['snapshot_id'] == prepared['snapshot_id']
+    assert svc.journal.restore(result['operations'][0]['operation_id'])['ok']
+    assert reopened.verify(prepared)['rows'][0]['status'] == 'needs_attention'
+
+
+def test_same_container_execution_skips_duplicate_pretransaction_hashes(tmp_path, monkeypatch):
+    from utils import replacement
+
+    old, new = pair(tmp_path)
+    svc = service(tmp_path)
+    prepared = svc.prepare(svc.preview([new], [old]))
+    monkeypatch.setattr(replacement, 'file_hash', lambda path: pytest.fail(f'redundant hash: {path}'))
+    assert svc.execute(prepared, validator=lambda path: True)['ok'] == 1
+
+
+def test_media_upgrade_cli_requires_reviewed_digest_and_respects_profile_lock(tmp_path, monkeypatch, capsys):
+    import main
+    from utils.profile_lock import ProfileLock
+    from utils.profile_runtime import open_profile
+
+    profile = open_profile(tmp_path / 'profile', create=True)
+    monkeypatch.setenv('JELLYFIN_TOOLKIT_DATA_DIR', str(profile))
+    monkeypatch.setattr('utils.media_upgrade.validate_restored_output', lambda *args: True)
+    old, new = pair(tmp_path)
+
+    assert main.main(['media-upgrade', 'prepare', '--candidate', str(new), '--original', str(old)]) == 0
+    prepared = json.loads(capsys.readouterr().out)
+    assert prepared['status'] == 'prepared' and old.read_bytes() == b'old video'
+    args = ['media-upgrade', 'execute', '--snapshot', prepared['snapshot_id'], '--sha256']
+    assert main.main([*args, '0' * 64]) == 1
+    assert json.loads(capsys.readouterr().out)['status'] == 'failed'
+    with ProfileLock(profile):
+        assert main.main([*args, prepared['snapshot_sha256']]) == 1
+    assert json.loads(capsys.readouterr().out)['status'] == 'failed'
+    assert old.read_bytes() == b'old video'
+    assert main.main([*args, prepared['snapshot_sha256']]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result['replaced'] == 1 and Path(result['report_path']).is_file()
+    assert old.read_bytes() == b'new video'
 
 
 def test_userdata_snapshotted_for_each_user_and_refresh_needs_explicit_verification(tmp_path):
@@ -133,7 +228,7 @@ def test_default_rest_adapter_snapshots_each_user_without_admin_substitution(tmp
     from utils.media_upgrade import JellyfinInheritanceAdapter
     old, new = pair(tmp_path)
     requests = []
-    def request(method, url, key, body=None):
+    def request(method, url, key, body=None, *, timeout=20):
         requests.append((method, url, body))
         if '/Items?' in url:
             return 200, {'Items': [{'Id': 'exact', 'Path': str(old)}, {'Id': 'same-code-wrong-path', 'Path': str(new)}], 'TotalRecordCount': 2}
@@ -247,7 +342,7 @@ def test_configured_server_missing_key_degrades_to_local_only(tmp_path):
 def test_server_remote_path_is_mapped_exactly_and_preserved(tmp_path, monkeypatch):
     from utils.media_upgrade import JellyfinInheritanceAdapter
     old, new = pair(tmp_path); remote = '/media/ABC-123 original.mp4'
-    def request(method, url, key, body=None):
+    def request(method, url, key, body=None, *, timeout=20):
         if '/Items?' in url:
             return 200, {'Items': [{'Id': 'exact', 'Path': remote}], 'TotalRecordCount': 1}
         if url.endswith('/Users'):
@@ -274,7 +369,7 @@ def test_staged_bytes_changed_by_validator_cannot_be_installed(tmp_path):
 def test_adapter_keeps_documented_userdata_identity_keys(tmp_path, monkeypatch):
     from utils.media_upgrade import JellyfinInheritanceAdapter
     old, _ = pair(tmp_path)
-    def request(method, url, key, body=None):
+    def request(method, url, key, body=None, *, timeout=20):
         if '/Items?' in url:
             return 200, {'Items': [{'Id': 'i1', 'Path': str(old)}], 'TotalRecordCount': 1}
         if url.endswith('/Users'):

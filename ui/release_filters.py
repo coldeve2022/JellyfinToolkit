@@ -4,7 +4,7 @@ from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QComboBox, QLi
     QLabel, QPushButton, QListWidget, QListWidgetItem, QStackedWidget, QMenu, QWidgetAction,
     QHeaderView, QStyle, QStyleOptionHeader)
 
-from censor.release_filter import FIELDS, OPS, FilterRule, describe, validate_rule
+from censor.release_filter import FIELDS, RELEASE_FIELDS, OPS, FilterRule, describe, validate_rule
 
 
 class FilterHeader(QHeaderView):
@@ -35,8 +35,16 @@ class FilterHeader(QHeaderView):
     def paintSection(self, painter, rect, logical_index):
         content = QRect(rect)
         content.setWidth(max(0, rect.width() - 22))
+        option = QStyleOptionHeader()
+        self.initStyleOptionForIndex(option, logical_index)
+        option.rect = content
+        # The base header uses the full section width for text layout, which
+        # clips the start of long labels when reserving room for our arrow.
+        text_width = max(0, content.width() - 24)
+        option.text = self.fontMetrics().elidedText(option.text, Qt.ElideRight, text_width)
         painter.save()
-        super().paintSection(painter, content, logical_index)
+        painter.setClipRect(content)
+        self.style().drawControl(QStyle.CE_Header, option, painter, self)
         painter.restore()
         option = QStyleOptionHeader()
         self.initStyleOption(option)
@@ -69,7 +77,8 @@ class ReleaseFilterBar(QWidget):
         self.logic.currentIndexChanged.connect(self.changed)
         row.addWidget(self.logic)
         self.field = QComboBox()
-        for key, spec in FIELDS.items():
+        for key in RELEASE_FIELDS:
+            spec = FIELDS[key]
             self.field.addItem(spec.label, key)
         row.addWidget(self.field)
         self.op = QComboBox()
@@ -139,7 +148,11 @@ class ReleaseFilterBar(QWidget):
     def set_rules(self, rules, logic='and'):
         self._rules = []
         invalid = []
+        removed = []
         for rule in rules:
+            if rule.field not in RELEASE_FIELDS:
+                removed.append(FIELDS[rule.field].label if rule.field in FIELDS else rule.field)
+                continue
             try:
                 validate_rule(rule)
             except ValueError as exc:
@@ -151,7 +164,12 @@ class ReleaseFilterBar(QWidget):
         self.logic.blockSignals(False)
         self._cancel()
         self._render()
-        self._set_error('旧条件未启用，请重新填写：' + '；'.join(invalid) if invalid else '')
+        messages = []
+        if removed:
+            messages.append('已停用移除的旧筛选条件：' + '、'.join(removed))
+        if invalid:
+            messages.append('旧条件未启用，请重新填写：' + '；'.join(invalid))
+        self._set_error('；'.join(messages))
 
     def _set_error(self, message):
         self.error.setText(message)

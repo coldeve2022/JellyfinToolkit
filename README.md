@@ -59,6 +59,8 @@
 
 **从源码运行**
 
+当前版本为 **3.30.2**。Windows 用户可从上方 Releases 下载最新安装包；也可以直接从源码运行：
+
 ```bash
 git clone https://github.com/coldeve2022/JellyfinToolkit.git
 cd JellyfinToolkit

@@ -165,14 +165,14 @@ def test_header_arrow_requests_filter_after_column_move(page, qtbot):
 def test_inline_remove_then_edit_keeps_other_conditions(page):
     bar = page.filter_bar
     bar.set_rules([FilterRule('number', 'contains', 'ABC'),
-                   FilterRule('files', 'gte', '1'), FilterRule('sources', 'contains', 'site')])
+                   FilterRule('files', 'gte', '1'), FilterRule('filename', 'contains', 'site')])
     bar.active.setCurrentRow(1)
     bar._remove()
     bar._edit(bar.active.item(1))
     bar.value.setText('updated')
     bar.add.click()
     assert bar.rules() == [FilterRule('number', 'contains', 'ABC'),
-                           FilterRule('sources', 'contains', 'updated')]
+                           FilterRule('filename', 'contains', 'updated')]
 
 
 def test_legacy_rule_restore_shows_invalid_input_and_preserves_or(page):
@@ -254,8 +254,9 @@ def test_publish_snapshot_updates_replacement_cells_without_reopening(page):
                 playback_ticks=0, play_count=0, tags=['Shared'], genres=[], name='Example')
     UserStateStore(service._db_path).publish(service._snapshot_key(), {service.normalize_path(item['path']): item})
     events.user_state_changed.emit(service.context_key, str(service._db_path.parent.resolve()))
-    assert page.table.item(0, 6).text() == '已喜欢'
-    assert page.table.item(0, 7).text() == '未播放'
+    from ui.pages.censor_replace import _COLUMN_FIELDS
+    assert page.table.item(0, _COLUMN_FIELDS.index('favorite')).text() == '已喜欢'
+    assert page.table.item(0, _COLUMN_FIELDS.index('played')).text() == '未播放'
     page.search.setText('Shared')
     assert not page.table.isRowHidden(0)
 

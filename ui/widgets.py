@@ -26,6 +26,10 @@ from PySide6.QtWidgets import (
     QStyle,
     QPushButton,
     QFileDialog,
+    QDialog,
+    QDialogButtonBox,
+    QPlainTextEdit,
+    QLineEdit,
 )
 
 from ui import theme
@@ -800,3 +804,142 @@ class CoverThumbDelegate(QStyledItemDelegate):
         # 无图占位
         painter.setPen(QColor(theme.color("text_muted")))
         painter.drawText(option.rect, Qt.AlignCenter, "–")
+
+
+def confirm_lines(rows) -> list[str]:
+    """确认框里每一行「新版本 → 原文件」。
+
+    只写文件名不写完整路径：同名附属文件本来就在同一目录，全路径几十条写下来
+    除了撑爆窗口没有别的作用（要看全路径，表格里有）。
+    """
+    return [f'{os.path.basename(str(row.get("source", "")))}'
+            f'  →  {os.path.basename(str(row.get("target", "")))}'
+            for row in rows]
+
+
+class ScrollableListDialog(QDialog):
+    """固定尺寸、清单可滚动的确认框。
+
+    ``QMessageBox`` 的正文会把窗口撑高：几十条路径就能让它比屏幕还高，
+    底下的「确认 / 取消」被顶到屏幕外，整批没法确认。这里把清单放进固定高度
+    的滚动区，条目再多也不会长过 460 像素。
+    """
+
+    def __init__(self, parent=None, *, title: str, headline: str,
+                 lines=None, rows=None, notes: str = '',
+                 ok_text: str = '确认', cancel_text: str = '取消',
+                 empty_text: str = ''):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setModal(True)
+        layout = QVBoxLayout(self)
+
+        head = QLabel(headline)
+        head.setWordWrap(True)
+        layout.addWidget(head)
+
+        body = list(lines) if lines is not None else confirm_lines(rows or [])
+        if body:
+            view = QPlainTextEdit()
+            view.setReadOnly(True)
+            view.setLineWrapMode(QPlainTextEdit.NoWrap)
+            view.setPlainText('\n'.join(body))
+            # 固定高度是重点：清单再长也不会把按钮挤出可视区域
+            view.setFixedHeight(260)
+            layout.addWidget(view)
+        elif empty_text:
+            layout.addWidget(QLabel(empty_text))
+
+        if notes:
+            note = QLabel(notes)
+            note.setWordWrap(True)
+            note.setProperty('cssClass', 'muted-label')
+            layout.addWidget(note)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText(ok_text)
+        buttons.button(QDialogButtonBox.Ok).setProperty('cssClass', 'accent')
+        buttons.button(QDialogButtonBox.Cancel).setText(cancel_text)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self.resize(720, 460)
+
+    @classmethod
+    def ask(cls, parent=None, **kwargs) -> bool:
+        return cls(parent, **kwargs).exec() == QDialog.Accepted
+
+
+class MultiPickDialog(QDialog):
+    """从一长串取值里多选（标签、演员这类可能上百个的维度）。
+
+    用 QMenu 铺一长条勾选项根本没法用：既不能搜索，也太高。这里给一个带搜索框
+    的列表，勾选后确定。搜索只过滤显示，已勾选但被过滤掉的项不会丢。
+    """
+
+    def __init__(self, parent=None, *, title: str = '选择', values=(), selected=(),
+                 hint: str = '', empty_text: str = '没有可选项'):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setModal(True)
+        self._all = [str(v) for v in values]
+        self._chosen = {str(v) for v in (selected or ())}
+
+        layout = QVBoxLayout(self)
+        if hint:
+            label = QLabel(hint)
+            label.setWordWrap(True)
+            layout.addWidget(label)
+
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('搜索…')
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._refill)
+        layout.addWidget(self.search)
+
+        self.list = QListWidget()
+        self.list.setSelectionMode(QListWidget.NoSelection)
+        self.list.setFixedHeight(300)
+        layout.addWidget(self.list)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText('确定')
+        buttons.button(QDialogButtonBox.Cancel).setText('取消')
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        if not self._all:
+            self.list.addItem(QListWidgetItem(empty_text))
+        else:
+            self._refill()
+        self.resize(460, 480)
+
+    def _refill(self):
+        word = self.search.text().strip().casefold()
+        self.list.clear()
+        for value in self._all:
+            if word and word not in value.casefold():
+                continue
+            item = QListWidgetItem(value)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if value in self._chosen else Qt.Unchecked)
+            self.list.addItem(item)
+        self.list.itemChanged.connect(self._remember)
+
+    def _remember(self, item):
+        if item.checkState() == Qt.Checked:
+            self._chosen.add(item.text())
+        else:
+            self._chosen.discard(item.text())
+
+    def selected_values(self) -> list[str]:
+        return [v for v in self._all if v in self._chosen]
+
+    @classmethod
+    def pick(cls, parent=None, **kwargs):
+        dialog = cls(parent, **kwargs)
+        if dialog.exec() != QDialog.Accepted:
+            return None
+        return dialog.selected_values()

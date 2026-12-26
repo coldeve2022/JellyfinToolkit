@@ -75,8 +75,10 @@ def validate_restored_output(original, output):
     return True, ""
 
 
-def preview_release_replacements(candidate_paths, originals, should_stop=None):
+def preview_release_replacements(candidate_paths, originals, should_stop=None,
+                                hasher=None):
     """Pair downloaded versions by complete work ID; never choose among copies."""
+    digest = hasher or file_hash
     from censor.numbering import parse_from_path
     from censor.releases.models import normalize_number
     index = {}
@@ -102,16 +104,23 @@ def preview_release_replacements(candidate_paths, originals, should_stop=None):
         plan.append(dict(source=str(value), target=target, candidates=matches, status=status,
                          error="" if status == "ready" else "需要选择要用的新版本",
                          convert_container=status == "container_convert",
-                         source_hash=file_hash(value), target_hash=file_hash(target) if target else None))
+                         source_hash=digest(value), target_hash=digest(target) if target else None))
+    mark_duplicate_targets(plan)
+    return plan
+
+
+def mark_duplicate_targets(plan):
     grouped = {}
     for row in plan:
-        if row["target"] and row["status"] == "ready":
+        if row.pop("duplicate_target", False):
+            row.update(status="container_convert" if row.get("convert_container") else "ready", error="")
+        if row["target"] and row["status"] in ("ready", "container_convert"):
             grouped.setdefault(path_key(row["target"]), []).append(row)
     for rows in grouped.values():
         if len(rows) > 1:
             for row in rows:
-                row.update(status="conflict", error="多个候选指向同一原文件，请只保留一个版本")
-    return plan
+                row.update(status="conflict", duplicate_target=True,
+                           error="多个候选指向同一原文件，请只保留一个版本")
 
 
 def transcode_container(source, target_suffix, *, log=print):
@@ -166,12 +175,13 @@ def execute_replacements(plan, *, journal=None, should_stop=None, log=print, val
             # 它和 ready 一样可以直接执行（执行时会先转封装）
             if row.get("status") not in ("ready", "container_convert") or not row.get("target"):
                 raise ValueError(row.get("error") or "配对未获确认")
-            if (
+            source = row["source"]
+            source_hash, target_hash = row["source_hash"], row["target_hash"]
+            if (row.get("convert_container") or source_hash is None or target_hash is None) and (
                 file_hash(row["source"]) != row["source_hash"]
                 or file_hash(row["target"]) != row["target_hash"]
             ):
                 raise ValueError("计划创建后文件发生变化，请重新审阅")
-            source = row["source"]
             if row.get("convert_container"):
                 suffix = Path(row["target"]).suffix
                 converted = transcode_container(source, suffix, log=log)
@@ -187,8 +197,8 @@ def execute_replacements(plan, *, journal=None, should_stop=None, log=print, val
                 kind="restored_replace",
                 # 转封装后源已经是程序生成的临时文件，原 source_hash 不再适用
                 # （原始文件在进入这一步之前已经校验过）
-                expected_source_hash=None if converted else row["source_hash"],
-                expected_target_hash=row["target_hash"],
+                expected_source_hash=None if converted else source_hash,
+                expected_target_hash=target_hash,
             )
             if converted:
                 Path(converted).unlink(missing_ok=True)

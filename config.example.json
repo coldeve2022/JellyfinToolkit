@@ -62,6 +62,8 @@
   "transcode_crf": 23,
   "ffmpeg_timeout": 900,
   "restored_suffix_marker": "restored",
+  "_comment_sync_tags": "版本替换成功后，把有码/薄码等状态标签改成「无码破解」，NFO 与 Jellyfin 同步；其它标签不动。",
+  "sync_uncensored_tags": true,
   "_comment_exclude": "路径包含这些关键词的目录不参与分析；留空表示不过滤。",
   "exclude_path_keywords": [],
   "score_th_keep": 55,

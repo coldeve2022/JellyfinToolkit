@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>无码破解处理 SOP · JellyfinToolkit</title>
+<style>
+  :root {
+    --bg: #fbfbfa; --panel: #fff; --ink: #1f2328; --muted: #6b7280;
+    --line: #e5e7eb; --accent: #2563eb; --ok: #059669; --warn: #d97706; --bad: #dc2626;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 15px/1.75 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  .wrap { max-width: 880px; margin: 0 auto; padding: 48px 28px 96px; }
+  h1 { font-size: 28px; margin: 0 0 6px; letter-spacing: -.3px; }
+  .sub { color: var(--muted); margin-bottom: 36px; font-size: 14px; }
+  h2 {
+    font-size: 19px; margin: 44px 0 14px; padding-bottom: 8px;
+    border-bottom: 1px solid var(--line);
+  }
+  h3 { font-size: 15px; margin: 26px 0 8px; }
+  p, li { color: #374151; }
+  ol, ul { padding-left: 22px; }
+  li { margin: 5px 0; }
+  code {
+    background: #f3f4f6; border-radius: 4px; padding: 1px 5px;
+    font: 13px/1.5 "Cascadia Mono", Consolas, monospace; color: #b91c1c;
+  }
+  pre {
+    background: #1f2328; color: #e6edf3; padding: 14px 16px; border-radius: 8px;
+    overflow-x: auto; font: 13px/1.6 "Cascadia Mono", Consolas, monospace;
+  }
+  pre code { background: none; color: inherit; padding: 0; }
+  table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 14px; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { background: #f9fafb; font-weight: 600; font-size: 13px; color: #4b5563; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 18px 20px; margin: 18px 0;
+  }
+  .tag {
+    display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 999px;
+    font-weight: 600; vertical-align: 1px;
+  }
+  .t-ok { background: #ecfdf5; color: var(--ok); }
+  .t-warn { background: #fffbeb; color: var(--warn); }
+  .t-bad { background: #fef2f2; color: var(--bad); }
+  .flow { margin: 22px 0; }
+  .step {
+    display: flex; gap: 14px; padding: 10px 0; border-bottom: 1px dashed var(--line);
+  }
+  .step:last-child { border-bottom: 0; }
+  .num {
+    flex: 0 0 26px; height: 26px; border-radius: 50%; background: var(--accent);
+    color: #fff; font-size: 13px; font-weight: 600; display: flex;
+    align-items: center; justify-content: center; margin-top: 2px;
+  }
+  .step b { font-weight: 600; }
+  .step .d { color: var(--muted); font-size: 13.5px; }
+  .note { border-left: 3px solid var(--warn); padding: 10px 14px; background: #fffbeb; border-radius: 0 6px 6px 0; margin: 14px 0; }
+  .note.bad { border-color: var(--bad); background: #fef2f2; }
+  .note.ok { border-color: var(--ok); background: #ecfdf5; }
+  .kbd { font-size: 12.5px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>无码破解处理 SOP</h1>
+<div class="sub">JellyfinToolkit 3.30.0 · 2026-11-07 · 基于 7 位演员、49 部人工确认有码作品的真实跑批验证</div>
+
+<div class="card">
+  <b>这套流程解决什么</b>
+  <p style="margin:8px 0 0">库里已经人工确认「有码」的作品，自动走完：找无码破解版 → 下载 → 没有的本地破解 → 替换回原路径 → 标记无码 → 同步标签。全程可中断、可续跑、可回滚。</p>
+</div>
+
+<h2>一、固定路径</h2>
+
+<table>
+  <tr><th>项</th><th>值</th><th>说明</th></tr>
+  <tr><td>Jellyfin 服务器</td><td><code>http://192.168.31.176:8920</code></td><td>必须配 API Key，否则同步拿不到演员等字段</td></tr>
+  <tr><td>媒体库范围</td><td>「电影」库</td><td>库标识失效时在设置里重选，否则报「无法验证媒体库范围」</td></tr>
+  <tr><td>Lada CLI</td><td><code>D:\常用jellyfin整理小工具\lada-build\src_cb\dist\lada\lada-cli.exe</code></td><td>构建版，比 <code>lada-v0.11.0</code> 目录里的新</td></tr>
+  <tr><td>Lada 管理器</td><td><code>D:\常用jellyfin整理小工具\lada-v0.11.0_windows_nvidia\start_manager.vbs</code></td><td>网页 <code>http://127.0.0.1:8767</code></td></tr>
+  <tr><td>破解输入</td><td><code>F:\破解视频</code></td><td>不放也无妨，Lada 不改源文件</td></tr>
+  <tr><td>破解输出</td><td><code>F:\破解视频\破解后</code></td><td>产物命名 <code>{原名}.restored.mp4</code></td></tr>
+  <tr><td>IDM 下载目录</td><td><code>J:\迅雷下载</code></td><td>IDM 默认目录，脚本按番号命名</td></tr>
+  <tr><td>作业目录</td><td><code>jellyfin-pixelation-implementation-v4\.local\</code></td><td>所有中间清单与日志</td></tr>
+</table>
+
+<h2>二、流程总览</h2>
+
+<div class="flow">
+  <div class="step"><div class="num">1</div><div><b>同步元数据</b><div class="d">拉演员 / 分辨率 / 时长 / 年份 / 厂牌 / 导演 / 分级 / 评分 / 字幕 / 入库时间</div></div></div>
+  <div class="step"><div class="num">2</div><div><b>盘点范围</b><div class="d">只取「人工确认有码 且 文件未变」的记录，按演员分组</div></div></div>
+  <div class="step"><div class="num">3</div><div><b>supjav 检索</b><div class="d">真实 Chrome 过 Cloudflare，找 <code>[无码破解]</code> 条目</div></div></div>
+  <div class="step"><div class="num">4</div><div><b>解析直链 + IDM</b><div class="d">详情页 → lk1 → 网盘 embed → get_video，交给 IDM 默认目录</div></div></div>
+  <div class="step"><div class="num">5</div><div><b>Lada 破解</b><div class="d">没有破解版的进 LADA Manager 队列，并行 2 个，网页可看可停</div></div></div>
+  <div class="step"><div class="num">6</div><div><b>替换 + 标记</b><div class="d">版本管理安全替换（事务备份），同时标无码、改 NFO 与服务器标签</div></div></div>
+  <div class="step"><div class="num">7</div><div><b>继承验证</b><div class="d">确认 Jellyfin 条目身份与播放记录仍在</div></div></div>
+</div>
+
+<h2>三、逐步操作</h2>
+
+<h3>1. 同步元数据</h3>
+<p>设置里选好「电影」库和观看账号，点「更多 → Jellyfin 喜欢与播放状态」。</p>
+<div class="note">
+  <b>必须走 API。</b>本地库模式只有 tags/genres，演员、分辨率、时长一律为空。配置了 API 时程序会自动优先走 API，本地库只作兜底。
+</div>
+
+<h3>2. 盘点：只处理人工标注过的</h3>
+<p>不要全库盲扫。只取「人工确认有码」且文件没被换过的记录：</p>
+<pre><code>confirmed = store.confirmed_censored(verify_identity=True)   # 全库 914 部
+# 按演员分组后，7 位演员合计 49 部待处理</code></pre>
+<p class="d">未标注的一律跳过——等人工标注后再进流程，避免把「未定」误当成「有码」。</p>
+
+<h3>3. supjav 检索</h3>
+<p>urllib 直连会被 403（Cloudflare）。用真实 Chrome + CDP：</p>
+<pre><code>chrome.exe --remote-debugging-port=9227 --user-data-dir=.local\cf-profile
+# 首次需人工点一次验证，cookie 存进 profile 后长期有效
+page.goto(f"https://supjav.com/zh/?s={number}")
+# 标题含 无码/破解/Reducing Mosaic 的条目即破解版</code></pre>
+<p class="d">实测 49 部里 23 部有破解版（47%）。多版本取 article id 最大的（最新）。</p>
+
+<h3>4. 解析直链并派发 IDM</h3>
+<p>详情页的 <code>data-link</code> 反转后请求 <code>lk1.supremejav.com</code>，再还原网盘直链。这条链路不经过 supjav，所以不受 Cloudflare 影响。</p>
+<pre><code>IDMan.exe /d "&lt;直链&gt;" /f "&lt;番号&gt;.mp4" /n
+# 不加 /p —— 用 IDM 默认目录</code></pre>
+<p class="d">服务器优先级 ST → VOE → FST。实测 22/23 成功，1 部 Streamtape 节点 SSL 异常，改走本地破解。</p>
+
+<h3>5. Lada 破解</h3>
+<p>没有破解版的进 LADA Manager 队列（<b>不要自己写 CLI 批处理</b>，管理器已有队列、进度、暂停、重试）：</p>
+<pre><code>POST /api/import  {"paths": [...], "only_unprocessed": true}
+POST /api/start
+GET  /api/status          # 进度
+POST /api/queue/pause     # 暂停队列</code></pre>
+<p>POST 需要 <code>X-Lada-Token</code>，token 内嵌在 <code>http://127.0.0.1:8767/</code> 的 HTML 里。</p>
+<div class="note">
+  <b>速度参考：</b>1080p 常规片约 1~2 小时/部，4K 4~6 小时，并行 2 个。29 部约 1.5~2 天 GPU 连续跑。
+</div>
+
+<h3>6. 替换 + 标记</h3>
+<p>走版本管理的安全替换（事务备份，可恢复），替换后立刻标记无码并同步标签：</p>
+<pre><code>plan = service.preview([新文件...], [原路径...])
+prepared = service.prepare(plan)      # 含服务器快照
+result = service.execute(prepared)    # 替换成功即写 NFO + 服务器标签
+svc.label(target, UNCENSORED, "已替换为无码破解版")</code></pre>
+<p class="d">标签同步会把状态类标签统一改成「无码破解」，剧情/演员等其它标签原样保留。</p>
+
+<h3>7. 继承验证</h3>
+<p>等 Jellyfin 刷完库，确认条目身份、播放记录、收藏状态都还在，没有变成新条目。</p>
+
+<h2>四、六个踩过的坑</h2>
+
+<table>
+  <tr><th>现象</th><th>真因</th><th>处理</th></tr>
+  <tr>
+    <td>文件名带 <code>-C</code> / 「破解」，检测仍是 <b>有码</b></td>
+    <td>文件名只是命名习惯，不代表内容真破了</td>
+    <td>一律以实测为准，强制重检（<code>recheck_manual=True</code>）</td>
+  </tr>
+  <tr>
+    <td>替换失败：「恢复视频时长与原版不符」</td>
+    <td>下载到的是删减版/剪辑版</td>
+    <td>拒绝替换（原件保留），转 Lada 用原文件破解</td>
+  </tr>
+  <tr>
+    <td>管理器重启后队列大面积丢失</td>
+    <td>队列写在单个 <code>queue.json</code>，强杀时只写一半</td>
+    <td>按「清单 − 已有产物」重建；关之前先暂停等落盘</td>
+  </tr>
+  <tr>
+    <td>替换成功但标记还是有码</td>
+    <td>批量任务被强杀时卡在「替换」与「标记」两步之间</td>
+    <td>按「文件已换 + 标记旧」特征回头补标记</td>
+  </tr>
+  <tr>
+    <td>同步报「无法验证媒体库范围」</td>
+    <td>服务器重建过库，配置里的库标识失效</td>
+    <td>设置里重新选一次媒体库</td>
+  </tr>
+  <tr>
+    <td>演员字段全是空</td>
+    <td>走了本地库（只有 tags/genres）</td>
+    <td>确认 API Key 已配，程序会自动优先 API</td>
+  </tr>
+</table>
+
+<h2>五、脚本清单</h2>
+
+<table>
+  <tr><th>脚本</th><th>作用</th></tr>
+  <tr><td><code>.local/supjav_batch_search.py</code></td><td>批量检索破解版（浏览器 CDP）</td></tr>
+  <tr><td><code>.local/download_pipeline.py</code></td><td>详情页进缓存 → 解析直链 → 派发 IDM</td></tr>
+  <tr><td><code>.local/resolver.py</code></td><td>直链解析核心（ST / VOE）</td></tr>
+  <tr><td><code>.local/replace_downloaded.py</code></td><td>替换下载版并标记</td></tr>
+  <tr><td><code>.local/replace_lada.py</code></td><td>替换 Lada 产物并标记（自动跳过找不到原文件的）</td></tr>
+  <tr><td><code>.local/check_27.py</code></td><td>对「文件变了但无标记」的做定向重检</td></tr>
+</table>
+
+<h2>六、一次完整跑批的检查点</h2>
+
+<ol>
+  <li>盘点数量对不对（人工确认有码且文件未变的记录数）；</li>
+  <li>检索命中率是否合理（本次 47%）；</li>
+  <li>下载文件大小 vs 探测值的完整性（≥95% 视为完整）；</li>
+  <li>替换结果里 <code>failed</code> 的原因是否都是时长/容器问题；</li>
+  <li>替换后标记数量 == 替换成功数量（不等就说明卡在中间被杀）；</li>
+  <li>Lada 队列剩余数 == 清单 − 已替换数（不等说明队列被重启打断）。</li>
+</ol>
+
+</div>
+</body>
+</html>

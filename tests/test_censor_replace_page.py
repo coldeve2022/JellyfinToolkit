@@ -115,14 +115,16 @@ def _rows(page):
     return {page.table.item(r, 0).text(): {
         "files": page.table.item(r, 1).text(),
         "result": page.table.item(r, 2).text(),
-        "seeds": page.table.item(r, 4).text(),
+        "candidates": page.table.item(r, 3).text(),
     } for r in range(page.table.rowCount())}
 
 
 def test_columns_are_number_oriented(page):
     from ui.pages.censor_replace import _COLUMNS
 
-    assert _COLUMNS == ["番号", "片数", "检索结果", "候选", "最大种子", "最近检索", "喜欢", "播放状态"]
+    from censor.release_filter import FIELDS, RELEASE_FIELDS
+    assert _COLUMNS == [FIELDS[key].label for key in RELEASE_FIELDS]
+    assert len(_COLUMNS) == 11
 
 
 def test_groups_paths_by_number(page):
@@ -180,7 +182,7 @@ def test_report_updates_row_and_panel(page):
     page._on_report(_report("B-456", Availability.CONFIRMED))
     rows = _rows(page)
     assert rows["B-456"]["result"].startswith("确有")
-    assert rows["B-456"]["seeds"] != "—"
+    assert rows["B-456"]["candidates"] == "1"
     assert "确有" in page.panel.lbl_summary.text()
 
 

@@ -763,6 +763,37 @@ class VerdictStore:
                         break
         return out
 
+    def stale_probes(self, should_stop=None, progress=None) -> dict:
+        """找出"磁盘上的文件已经换了、但检测记录还是旧版本"的路径。
+
+        最典型的来源：先用 Lada 破了码、或者下载了无码版覆盖原文件，检测页里
+        却还挂着当时手动打的「有码」。人工标记按文件版本绑定，重新检测一次就会
+        自然失效 —— 所以这里只要把人找出来，不必逐条去改。
+
+        比对先用 stat 比大小和纳秒 mtime（替换过的文件几乎必然在这里就不同），
+        只有两者都一样时才抽样比哈希，几千条记录走快速路径是毫秒级。
+        """
+        from censor.identity import CHANGED, MISSING, UNKNOWN, compare_recorded
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT path, file_identity, state, updated_at FROM censor_probe "
+                "ORDER BY updated_at DESC").fetchall()
+        changed, missing, unknown = [], 0, 0
+        for index, (path, identity, state, updated_at) in enumerate(rows, 1):
+            if should_stop and should_stop():
+                break
+            status = compare_recorded(path, identity)
+            if status == CHANGED:
+                changed.append(dict(path=path, state=state, updated_at=updated_at))
+            elif status == MISSING:
+                missing += 1
+            elif status == UNKNOWN:
+                unknown += 1
+            if progress and index % 50 == 0:
+                progress(index, len(rows), len(changed))
+        return dict(changed=changed, missing=missing, unknown=unknown, scanned=len(rows))
+
     def confirmed_censored(self, verify_identity=True) -> list[VideoVerdict]:
         """**已人工确认「有码」**的记录 —— 阶段二（找替换）的唯一数据来源。
 

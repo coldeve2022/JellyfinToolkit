@@ -11,15 +11,14 @@ import uuid
 from copy import deepcopy
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Signal, Qt
-from PySide6.QtGui import QCursor
+from PySide6.QtCore import QThread, Signal, Qt, QUrl
+from PySide6.QtGui import QCursor, QDesktopServices
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
-    QMessageBox,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -30,12 +29,16 @@ from PySide6.QtWidgets import (
 
 from config import ToolkitConfig
 
-from ui.widgets import DragDropListWidget, LogPanel, InfoCard, FileInputActions
+from ui.widgets import (DragDropListWidget, LogPanel, InfoCard, FileInputActions,
+                        ScrollableListDialog)
 from utils.censor_tags import update_jellyfin_db_tags
 from utils.nfo import update_nfo_censor_tags
 from utils.nfo_source import find_nfo
 from ui.services import CallWorker, events, after_stopped
 from utils.media_upgrade import MediaUpgradeService
+from utils.replacement import mark_duplicate_targets
+
+_UPGRADE_RUNNABLE = ('ready', 'container_convert')
 
 #: 配对状态的中文名（原来直接把 ready / ambiguous 抛给用户看）
 _UPGRADE_STATUS = {
@@ -44,6 +47,12 @@ _UPGRADE_STATUS = {
     'container_convert': '要转封装',
     'not_found': '没找到新版本',
     'conflict': '冲突',
+    'blocked': '已阻止',
+    'replaced': '已替换',
+    'needs_attention': '待核对',
+    'verified': '已核对',
+    'failed': '失败',
+    'cancelled': '已取消',
 }
 
 
@@ -59,13 +68,17 @@ def apply_candidate_choice(rows, index, path) -> bool:
     candidates = entry.get('candidates') or []
     if path not in candidates:
         return False
+    if path != entry.get('target'):
+        entry['target_identity'] = None
     entry['target'] = path
-    entry['status'] = 'ready'
+    entry['convert_container'] = Path(entry['source']).suffix.lower() != Path(path).suffix.lower()
+    entry['status'] = 'container_convert' if entry['convert_container'] else 'ready'
     entry['error'] = ''
     # 标记"这是用户手动从候选里指定的"：保存快照时不能拿重新预览的结果
     # 严格比对 target —— 重新预览时这一行仍然是多候选（target 为空），
     # 严格比会判定"计划已变化"，于是保存失败、让你重新预览、又回到待选 —— 死循环。
     entry['chosen'] = True
+    mark_duplicate_targets(rows)
     return True
 
 
@@ -78,6 +91,7 @@ def drop_plan_row(rows, index) -> bool:
     if not isinstance(rows, list) or not (0 <= index < len(rows)):
         return False
     del rows[index]
+    mark_duplicate_targets(rows)
     return True
 
 
@@ -224,31 +238,23 @@ class UpgradeWorker(QThread):
         try:
             service = MediaUpgradeService(self.cfg, data_dir=self.data_dir)
             if self.phase == 'preview':
-                value = service.preview(*self.payload, cancel=cancel)
+                value = service.preview(*self.payload, cancel=cancel, hash_files=False)
             elif self.phase == 'prepare':
-                value = service.prepare(self.payload, cancel=cancel)
+                value = service.prepare(self.payload, cancel=cancel, log=self.log.emit)
                 self._save_reference(value, 'prepared')
             elif self.phase == 'execute':
                 value = service.execute(self.payload, cancel=cancel, log=self.log.emit)
                 self._save_reference(self.payload, 'executed')
             elif self.phase == 'verify':
-                value = service.verify(self.payload, cancel=cancel)
+                value = service.verify(self.payload, cancel=cancel, log=self.log.emit)
             elif self.phase == 'reload':
                 latest = self.data_dir / 'latest.json'
                 if not latest.exists():
-                    raise ValueError('还没有保存过快照。先点「2. 保存进度快照」，'
-                                     '存好之后「载入上次记录」才有东西可读')
+                    raise ValueError('还没有保存过快照。请先预览配对，再选择「审阅并替换…」。')
                 reference = json.loads(latest.read_text(encoding='utf-8'))
                 if reference.get('context_key') != _configuration_key(self.cfg):
                     raise ValueError('上次快照属于其他服务器/配置；请重新预览并保存快照')
-                snapshot_id = reference['snapshot_id']
-                if len(snapshot_id) != 32 or any(ch not in '0123456789abcdef' for ch in snapshot_id):
-                    raise ValueError('上次快照引用无效')
-                path = self.data_dir / 'snapshots' / (snapshot_id + '.json')
-                prepared = json.loads(path.read_text(encoding='utf-8'))
-                prepared.update(snapshot_path=str(path), snapshot_sha256=reference['snapshot_sha256'])
-                # The backend validates its fixed snapshot location, bytes, and contents.
-                service._load(prepared)
+                prepared = service.load_snapshot(reference['snapshot_id'], reference['snapshot_sha256'])
                 value = {'prepared': prepared, 'state': reference.get('state')}
             else:
                 raise ValueError('未知版本管理阶段')
@@ -272,6 +278,7 @@ class ReplacePage(QWidget):
         self._executed = False
         self._revision = 0
         self._prepared_context = None
+        self._report_path = None
         self._setup_ui()
         self.list_restored.paths_changed.connect(self._invalidate_plan)
         self.list_library.paths_changed.connect(self._invalidate_plan)
@@ -286,7 +293,7 @@ class ReplacePage(QWidget):
         layout.addWidget(title)
         layout.addWidget(InfoCard(
             '将已下载的更高画质或其他本地版本按完整标识配对，保留原文件路径、NFO、字幕及可恢复备份。\n'
-            '先预览配对，再保存元数据和每个可访问用户的状态快照；审阅确认后才替换。服务器刷新完成后单独验证继承。'))
+            '预览配对后选择「审阅并替换…」，后台自动准备快照。确认后才替换，服务器刷新完成后可核对继承。'))
         self.match_mode = QComboBox()
         self.match_mode.addItem('通用本地版本：按完整标识配对并保留元数据', 'upgrade')
         self.match_mode.addItem('兼容：按 restored 文件名配对', 'restored')
@@ -329,11 +336,11 @@ class ReplacePage(QWidget):
         layout.addWidget(self.log_panel)
         buttons = QHBoxLayout()
         for attribute, text, callback in (
-            ('btn_preview', '1. 预览配对', self._preview),
-            ('btn_prepare', '2. 保存进度快照', self._prepare_upgrade),
-            ('btn_start', '3. 审阅后替换…', self._start),
-            ('btn_verify', '4. 核对结果', self._verify_upgrade),
+            ('btn_preview', '预览配对', self._preview),
+            ('btn_start', '审阅并替换…', self._start),
+            ('btn_verify', '核对继承', self._verify_upgrade),
             ('btn_reload', '载入上次记录', self._reload_upgrade),
+            ('btn_records', '查看记录', self._open_records),
             ('btn_stop', '停止', self._stop)):
             button = QPushButton(text)
             button.clicked.connect(callback)
@@ -344,7 +351,7 @@ class ReplacePage(QWidget):
         clear.clicked.connect(self._clear)
         buttons.addWidget(clear)
         layout.addLayout(buttons)
-        self.stats = QLabel('按 1 → 4 依次操作')
+        self.stats = QLabel('加入新版本和原文件后，预览配对。')
         self.stats.setWordWrap(True)
         self.stats.setProperty('cssClass', 'muted-label')
         layout.addWidget(self.stats)
@@ -359,15 +366,15 @@ class ReplacePage(QWidget):
     def _sync_buttons(self):
         rows = self._plan.get('rows', []) if isinstance(self._plan, dict) else (self._plan or [])
         # "要转封装"和"就绪"一样能执行：转换是程序自己做的，不需要用户干预
-        runnable = ('ready', 'container_convert')
-        ready = bool(rows) and all(row.get('status') in runnable for row in rows)
-        prepared_ready = bool(self._prepared) and all(
-            row.get('status') in runnable for row in self._prepared.get('rows', []))
-        self.btn_prepare.setVisible(self._generic())
+        ready = bool(rows) and all(row.get('status') in _UPGRADE_RUNNABLE for row in rows)
+        prepared_rows = self._prepared.get('rows', []) if self._prepared else []
+        prepared_ready = bool(prepared_rows) and all(
+            row.get('status') in _UPGRADE_RUNNABLE for row in prepared_rows)
         self.btn_verify.setVisible(self._generic())
         self.btn_reload.setVisible(self._generic())
-        self.btn_prepare.setEnabled(self._generic() and ready and not self._executed)
-        self.btn_start.setEnabled(prepared_ready and not self._executed if self._generic() else ready)
+        self.btn_records.setVisible(self._generic())
+        self.btn_start.setEnabled((prepared_ready or ready)
+                                  and not self._executed if self._generic() else ready)
         self.btn_verify.setEnabled(self._generic() and bool(self._prepared) and self._executed)
         self.btn_stop.setEnabled(busy(self))
 
@@ -385,14 +392,14 @@ class ReplacePage(QWidget):
         if busy(self):
             after_stopped(self, self._sync_buttons)
 
-    def _run_upgrade(self, phase, payload):
+    def _run_upgrade(self, phase, payload, *, review=False):
         from config import DATA_DIR
         context = self._context()
         worker = UpgradeWorker(deepcopy(self.cfg), Path(DATA_DIR) / 'media_upgrades', phase, payload)
         self._worker = worker
         worker.log.connect(self.log_panel.log)
         worker.error.connect(self.log_panel.log_error)
-        worker.result.connect(lambda result: self._upgrade_result(phase, result, context))
+        worker.result.connect(lambda result: self._upgrade_result(phase, result, context, review=review))
         worker.finished.connect(lambda: after_stopped(self, self._sync_buttons))
         self.btn_stop.setEnabled(True)
         start_task(self, worker, {'preview': '预览本地视频版本配对', 'prepare': '保存版本继承快照',
@@ -426,7 +433,7 @@ class ReplacePage(QWidget):
         rows = plan.get('rows', []) if isinstance(plan, dict) else plan
         self._render_rows(rows)
         self._sync_buttons()
-        self.stats.setText(f'配对计划 {len(rows)} 项；冲突、多候选或封装格式不同时请调整输入。保存快照不会替换视频。')
+        self.stats.setText(f'配对计划 {len(rows)} 项。处理冲突或多候选后，可审阅并替换。')
 
     def _render_rows(self, rows):
         self.pairs.setRowCount(0)
@@ -438,8 +445,16 @@ class ReplacePage(QWidget):
             summary = entry.get('inheritance_note') or entry.get('inheritance_summary', '')
             if entry.get('server'):
                 summary = f"元数据已快照；{len(entry['server'].get('users', {}))} 个用户状态；保留 NFO/字幕"
+            # 标签同步结果：NFO 与 Jellyfin 两边分别标，失败要能一眼看出来
+            steps = (entry.get('tag_sync') or {}).get('steps') or {}
+            if steps:
+                marks = {'updated': '已改', 'skipped': '跳过',
+                         'failed': '失败', 'unsupported': '不支持'}
+                summary += (f"；标签：NFO {marks.get(steps.get('nfo'), '—')}"
+                            f"、Jellyfin {marks.get(steps.get('server'), '—')}")
             if entry.get('error'):
-                summary = entry['error']
+                summary = entry['error'] + (f"（{summary.split('；标签：')[-1]}）"
+                                            if '；标签：' in summary else '')
             status = entry.get('status', '')
             candidates = entry.get('candidates', [])
             pair_text = entry.get('target') or ' / '.join(candidates)
@@ -461,8 +476,8 @@ class ReplacePage(QWidget):
             return
         entry = rows[row]
         menu = QMenu(self)
-        if entry.get('status') == 'ambiguous':
-            menu.addAction('选择版本…', lambda: self._choose_candidate(row))
+        if entry.get('status') in ('ambiguous', 'conflict') and entry.get('candidates'):
+            menu.addAction('选择原文件…', lambda: self._choose_candidate(row))
         menu.addAction('从配对里移除', lambda: self._drop_row(row))
         menu.exec(self.pairs.viewport().mapToGlobal(pos))
 
@@ -470,27 +485,25 @@ class ReplacePage(QWidget):
         rows = self._plan.get('rows', []) if isinstance(self._plan, dict) else []
         if not drop_plan_row(rows, row):
             return
+        self._revision += 1
+        self._prepared = None
+        self._prepared_context = None
         self._render_rows(rows)
         self._sync_buttons()
         self.log_panel.log('已从本次配对里移除该文件；原文件不会被改动')
 
     def _choose_candidate(self, row: int, _column: int = 0) -> None:
-        """给"匹配到多个新版本"的行一个选择入口。
-
-        以前这类行只有一句"需要选择唯一版本并匹配封装格式"，界面上却没有
-        任何可选的地方 —— 而且只要有一行没定，整批的「保存进度快照」就是
-        灰的，等于卡死。
-        """
+        """Select the original media path when a candidate has several matches."""
         rows = self._plan.get('rows', []) if isinstance(self._plan, dict) else []
         if not (0 <= row < len(rows)):
             return
         entry = rows[row]
         status = entry.get('status', '')
-        if status == 'ready':
+        if status not in ('ambiguous', 'conflict'):
             return
         candidates = entry.get('candidates') or []
         if not candidates:
-            self.log_panel.log_warning('这一行没有可选的本地新版本；先在左上「添加文件…」加入')
+            self.log_panel.log_warning('这一行没有可选的原文件，请检查右侧的媒体库原文件清单。')
             return
         menu = QMenu(self)
         for path in candidates:
@@ -502,20 +515,30 @@ class ReplacePage(QWidget):
             return
         if not apply_candidate_choice(rows, row, chosen.data()):
             return
+        self._revision += 1
+        self._prepared = None
+        self._prepared_context = None
         self._render_rows(rows)
         self._sync_buttons()
         if entry.get('convert_container'):
-            suffix = Path(entry['source']).suffix
+            suffix = Path(entry['target']).suffix
             self.log_panel.log(f'已选定：{os.path.basename(entry["target"])}'
                                f'（封装不同，替换前会用 ffmpeg 无损转换成 {suffix}）')
         else:
-            self.log_panel.log(f'已选定：{os.path.basename(entry["target"])}；可继续保存进度快照')
+            self.log_panel.log(f'已选定：{os.path.basename(entry["target"])}')
 
-    def _prepare_upgrade(self):
+    def _prepare_upgrade(self, *, review=False):
         if busy(self) or not self._generic() or not isinstance(self._plan, dict):
             return
         self._prepared = None
-        self._run_upgrade('prepare', self._plan)
+        self.stats.setText('正在校验文件并准备继承快照…')
+        self._run_upgrade('prepare', self._plan, review=review)
+
+    def _open_records(self):
+        from config import DATA_DIR
+        path = Path(self._report_path) if self._report_path else Path(DATA_DIR) / 'media_upgrades'
+        if not path.exists() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            self.log_panel.log_warning('暂时没有可打开的记录。')
 
     def _verify_upgrade(self):
         if busy(self) or not self._generic() or not self._prepared or not self._executed:
@@ -530,12 +553,12 @@ class ReplacePage(QWidget):
 
         if not (Path(DATA_DIR) / 'media_upgrades' / 'latest.json').exists():
             self.log_panel.log_warning(
-                '还没有保存过快照，没有可载入的记录。先「1. 预览配对」→「2. 保存进度快照」')
+                '还没有保存过快照。预览配对后选择「审阅并替换…」。')
             return
         self._invalidate_plan()
         self._run_upgrade('reload', None)
 
-    def _upgrade_result(self, phase, result, context):
+    def _upgrade_result(self, phase, result, context, *, review=False):
         if phase == 'execute':
             changed = [row['target'] for row in result.get('operations', []) if row.get('ok') or row.get('state') == 'partial']
             if changed:
@@ -543,18 +566,28 @@ class ReplacePage(QWidget):
         if context != self._context():
             self.log_panel.log_warning('输入或配置已变化，旧任务结果未作为当前计划；可在任务中心审阅已执行的文件操作。')
             return
+        self._report_path = result.get('report_path') or self._report_path
         if phase == 'preview':
             self._show_plan(result)
         elif phase == 'prepare':
             self._prepared = result
             self._prepared_context = context
             self._render_rows(result.get('rows', []))
-            blocked = sum(row.get('status') != 'ready' for row in result.get('rows', []))
+            blocked = sum(row.get('status') not in _UPGRADE_RUNNABLE for row in result.get('rows', []))
             self.stats.setText(f"继承快照已保存：{result['snapshot_id']}；未替换视频。" + (f' {blocked} 项未就绪，详见表格。' if blocked else ' 请审阅配对和快照摘要后确认替换。'))
+            if review and not blocked:
+                after_stopped(self, lambda: self._start() if context == self._context() else None)
         elif phase == 'execute':
             self._executed = True
             self._render_rows(result.get('rows', []))
-            self.stats.setText(f"本地替换成功 {result.get('ok', 0)}；失败 {result.get('fail', 0)}；待验证/人工处理 {result.get('needs_attention', 0)}。" + (' 已停止。' if result.get('cancelled') else '') + ' 服务器刷新排队不表示继承已完成。')
+            tag_failed = sum(1 for row in result.get('rows', [])
+                             if (row.get('tag_sync') or {}).get('error'))
+            self.stats.setText(
+                f"本地替换成功 {result.get('replaced', result.get('ok', 0))}；失败 {result.get('fail', 0)}；"
+                f"待验证/人工处理 {result.get('needs_attention', 0)}。"
+                + (f" 标签同步失败 {tag_failed} 项。" if tag_failed else '')
+                + (' 已停止。' if result.get('cancelled') else '')
+                + ' 服务器刷新排队不表示继承已完成。')
             if result.get('error'):
                 self.log_panel.log_error(result['error'])
         elif phase == 'verify':
@@ -608,26 +641,34 @@ class ReplacePage(QWidget):
         if busy(self, mutating=True):
             return
         if self._generic():
-            if not self._prepared or self._executed or self._prepared_context != self._context():
-                self.log_panel.log_warning('请先为当前配对保存继承快照并审阅。')
+            if self._executed:
                 return
-            rows = self._prepared.get('rows', [])
-            if not rows or any(row.get('status') not in ('ready', 'container_convert')
-                               for row in rows):
-                self.log_panel.log_warning('快照里有还没处理的项目，请先修正配对。')
+            rows = self._prepared.get('rows', []) if self._prepared else []
+            if (not rows or self._prepared_context != self._context()
+                    or any(row.get('status') not in _UPGRADE_RUNNABLE for row in rows)):
+                rows = self._plan.get('rows', []) if isinstance(self._plan, dict) else []
+                if rows and all(row.get('status') in _UPGRADE_RUNNABLE for row in rows):
+                    self._prepare_upgrade(review=True)
                 return
-            detail = '\n'.join(row['source'] + ' → ' + row['target'] for row in rows)
             converts = sum(1 for row in rows if row.get('convert_container'))
+            notes = ['原件保留可恢复备份。启用状态标签同步时，NFO 标签可能更新。',
+                     '服务器刷新完成后可核对收藏和播放状态。']
             if converts:
-                detail += (f'\n\n其中 {converts} 条封装不同，会先用 ffmpeg 无损转封装'
-                           f'（-c copy，不重新编码）再替换')
-            if QMessageBox.question(self, '确认本地版本替换', detail + '\n\n将按已保存的同一快照替换。原件保留可恢复备份，NFO/字幕保留原字节。服务器继承需刷新完成后单独验证。确认执行？', QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+                notes.insert(0, f'其中 {converts} 条封装不同，会先用 ffmpeg 无损转封装'
+                                f'（-c copy，不重新编码）再替换。')
+            if ScrollableListDialog.ask(
+                    self, title='确认本地版本替换',
+                    headline=f'将替换 {len(rows)} 个文件，清单如下：',
+                    rows=rows, notes='\n'.join(notes)) and self._prepared_context == self._context():
                 self._run_upgrade('execute', self._prepared)
             return
         if not self._plan or any(row['status'] != 'ready' for row in self._plan):
             return
-        detail = '\n'.join(row['source'] + ' → ' + row['target'] for row in self._plan)
-        if QMessageBox.question(self, '确认兼容替换计划', detail + '\n\n兼容模式会运行原有恢复视频元数据同步。原件保留备份。确认执行？', QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+        if not ScrollableListDialog.ask(
+                self, title='确认兼容替换计划',
+                headline=f'将替换 {len(self._plan)} 个文件，清单如下：',
+                rows=self._plan,
+                notes='兼容模式会运行原有恢复视频元数据同步。原件保留备份。'):
             return
         self._worker = ReplaceWorker(self.list_restored.get_all_paths(), self.list_library.get_all_paths(), self.cfg.restored_suffix_marker, deepcopy(self.cfg))
         self._worker.plan = deepcopy(self._plan)

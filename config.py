@@ -67,6 +67,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # 单文件 ffmpeg 处理超时（秒）：超过则 kill 并保留原文件（防损坏文件无限挂起）
     "ffmpeg_timeout": 900,
     "restored_suffix_marker": "restored",
+    # 版本替换成功后，把状态标签（有码/薄码/无码…）统一改成「无码破解」：
+    # NFO 与 Jellyfin 两边都同步，只动状态标签，其它标签原样保留。
+    "sync_uncensored_tags": True,
     # 清理范围：路径含以下关键词的目录默认不参与分析。留空表示不过滤
     "exclude_path_keywords": [],
     # 评分阈值（百分比）：命中度 >= 此 -> 可能喜欢；<= 此 -> 建议删除
@@ -497,6 +500,7 @@ class ToolkitConfig:
     transcode_crf: int = DEFAULT_CONFIG["transcode_crf"]
     ffmpeg_timeout: int = DEFAULT_CONFIG["ffmpeg_timeout"]
     restored_suffix_marker: str = DEFAULT_CONFIG["restored_suffix_marker"]
+    sync_uncensored_tags: bool = DEFAULT_CONFIG["sync_uncensored_tags"]
     exclude_path_keywords: List[str] = field(default_factory=lambda: list(DEFAULT_CONFIG["exclude_path_keywords"]))
     score_th_keep: int = DEFAULT_CONFIG["score_th_keep"]
     score_th_delete: int = DEFAULT_CONFIG["score_th_delete"]

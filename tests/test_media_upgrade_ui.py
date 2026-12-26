@@ -20,29 +20,35 @@ def test_receive_originals_only_queues_in_generic_mode(qapp, qtbot, tmp_path, mo
     assert not page.btn_start.isEnabled() and original.read_bytes() == b'old'
 
 
-def test_generic_prepare_is_separate_and_config_invalidates_snapshot(qapp, qtbot, tmp_path, monkeypatch):
+def test_generic_review_prepares_in_background_and_config_invalidates_snapshot(qapp, qtbot, tmp_path, monkeypatch):
     import ui.pages.replace as module
     from ui.services import events
     calls = []
     class Service:
         def __init__(self, cfg, data_dir=None):
             self.cfg = deepcopy(cfg)
-        def preview(self, candidates, originals, cancel=None):
+        def preview(self, candidates, originals, cancel=None, *, hash_files=True):
+            assert not hash_files
             calls.append('preview')
             return {'rows': [{'source': candidates[0], 'target': originals[0], 'identifier': 'ABC-123', 'status': 'ready', 'candidates': [originals[0]], 'inheritance_summary': 'local'}]}
-        def prepare(self, plan, cancel=None):
+        def prepare(self, plan, cancel=None, log=print):
             calls.append('prepare'); return dict(plan, snapshot_id='a'*32, snapshot_path=str(tmp_path / 'fixture.json'), snapshot_sha256='hash')
         def execute(self, *args, **kwargs):
             calls.append('execute'); raise AssertionError('prepare must never execute')
     monkeypatch.setattr(module, 'MediaUpgradeService', Service)
+    def decline(*args, **kwargs):
+        calls.append('review')
+        return False
+    monkeypatch.setattr(module.ScrollableListDialog, 'ask', decline)
     page = module.ReplacePage(ToolkitConfig()); qtbot.addWidget(page)
     original = tmp_path / 'ABC-123 original.mp4'; candidate = tmp_path / 'ABC-123 better.mp4'
     original.write_bytes(b'old'); candidate.write_bytes(b'new')
     page.receive_originals([str(original)]); page._add_to_restored([str(candidate)])
     page._preview(); wait_page(qtbot, page)
-    assert calls == ['preview'] and page.btn_prepare.isEnabled() and not page.btn_start.isEnabled()
-    page._prepare_upgrade(); wait_page(qtbot, page)
-    assert calls == ['preview', 'prepare'] and page.btn_start.isEnabled()
+    assert calls == ['preview'] and page.btn_start.isEnabled()
+    page._start()
+    qtbot.waitUntil(lambda: calls == ['preview', 'prepare', 'review'], timeout=5000)
+    assert page.btn_start.isEnabled()
     assert page.pairs.columnCount() >= 5
     events.config_changed.emit()
     assert page._prepared is None and not page.btn_start.isEnabled()
@@ -83,19 +89,23 @@ def test_generic_nav_label_and_main_transfer_wiring(qapp, qtbot, monkeypatch):
 
 
 def test_generic_confirm_defaults_to_no_and_never_executes_on_decline(qapp, qtbot, monkeypatch):
+    """确认框点取消就绝不执行 —— 现在走的是自定义对话框，不是 QMessageBox。"""
     import ui.pages.replace as module
     page = module.ReplacePage(ToolkitConfig()); qtbot.addWidget(page)
     page._prepared = {'rows': [{'source': 'candidate.mp4', 'target': 'original.mp4', 'status': 'ready'}]}
     page._prepared_context = page._context()
     calls = []
-    def decline(*args):
-        assert args[-1] == module.QMessageBox.No
-        calls.append('confirmed-no')
-        return module.QMessageBox.No
-    monkeypatch.setattr(module.QMessageBox, 'question', decline)
+
+    def decline(*args, **kwargs):
+        calls.append(('declined', kwargs.get('headline')))
+        return False
+
+    monkeypatch.setattr(module.ScrollableListDialog, 'ask', decline)
     monkeypatch.setattr(page, '_run_upgrade', lambda *a: calls.append('executed'))
     page._start()
-    assert calls == ['confirmed-no']
+
+    assert len(calls) == 1 and calls[0][0] == 'declined'
+    assert '1 个文件' in calls[0][1]
 
 
 def test_execute_reports_mutations_even_when_latest_reference_cannot_be_saved(qapp, qtbot, monkeypatch, tmp_path):
@@ -139,3 +149,27 @@ def test_stale_preview_result_is_discarded_after_configuration_change(qapp, qtbo
     events.config_changed.emit()
     page._upgrade_result('preview', {'rows': [{'status': 'ready', 'source': 'a', 'target': 'b'}]}, context)
     assert page._plan is None and page.pairs.rowCount() == 0
+
+
+def test_confirm_dialog_height_does_not_grow_with_rows(qapp):
+    """几十条时确认框必须还能点到按钮 —— 高度不能跟着条数涨。
+
+    原来确认框是 QMessageBox 正文拼满全路径，条目一多窗口比屏幕还高，
+    底下的按钮直接被顶出去，整批没法确认。
+    """
+    from ui.widgets import ScrollableListDialog
+
+    rows = [{'source': f'C:/lib/f{i}.mp4', 'target': f'C:/media/g{i}.mp4'}
+            for i in range(80)]
+    small = ScrollableListDialog(None, title='t', headline='h', rows=rows[:1])
+    large = ScrollableListDialog(None, title='t', headline='h', rows=rows)
+    assert large.sizeHint().height() == small.sizeHint().height()
+    assert large.sizeHint().height() < 800, '确认框不该高过屏幕'
+
+
+def test_confirm_lines_show_file_names_not_full_paths(qapp):
+    from ui.widgets import confirm_lines
+
+    rows = [{'source': 'C:/very/long/library/path/a.mp4',
+             'target': 'D:/another/place/b.mp4'}]
+    assert confirm_lines(rows) == ['a.mp4  →  b.mp4']

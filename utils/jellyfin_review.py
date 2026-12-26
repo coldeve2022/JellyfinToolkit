@@ -279,7 +279,9 @@ class JellyfinReviewService:
             if not self.user_id:
                 raise JellyfinReviewError('请明确选择观看用户')
             local = self._local_source()
-            if local is not None:
+            # 本地库读不到演员、分辨率、时长这些字段（那边只有 tags/genres）；
+            # 配了服务器 API 就优先走 API，本地库留作没配 API 时的兜底。
+            if local is not None and not (self.server and self._api_key):
                 rows, summary['unknown'] = self._local_rows(local, should_stop)
                 self._publish(rows, summary, should_stop)
                 summary['effective_source_path'] = str(local['path'])
@@ -292,7 +294,10 @@ class JellyfinReviewService:
             collected, start, expected = {}, 0, None
             while True:
                 params = urlencode({'recursive': 'true', 'includeItemTypes': 'Movie,Video,Episode,Trailer,MusicVideo',
-                                    'fields': 'UserData,Path,Tags,Genres', 'enableUserData': 'true',
+                                    'fields': ('UserData,Path,Tags,Genres,People,Studios,ProductionYear,'
+                                           'OfficialRating,CommunityRating,RunTimeTicks,'
+                                           'Container,DateCreated,Height,HasSubtitles'),
+                                    'enableUserData': 'true',
                                     'startIndex': start, 'limit': self.PAGE_SIZE, 'enableTotalRecordCount': 'true'})
                 data = self._read('/Users/' + quote(self.user_id, safe='') + '/Items?' + params, should_stop)
                 if not isinstance(data, dict) or not isinstance(data.get('Items'), list):
@@ -328,7 +333,26 @@ class JellyfinReviewService:
                            'play_count': self._number(ud.get('PlayCount')) if mapped else 0,
                            'has_progress': (self._number(ud.get('PlaybackPositionTicks')) > 0) if mapped and ud else None,
                            'tags': [s for s in (item.get('Tags') or []) if isinstance(s, str)],
-                           'genres': [s for s in (item.get('Genres') or []) if isinstance(s, str)]}
+                           'actors': [p['Name'] for p in (item.get('People') or [])
+                                      if isinstance(p, dict) and p.get('Type') == 'Actor'
+                                      and isinstance(p.get('Name'), str) and p['Name']],
+                           'genres': [s for s in (item.get('Genres') or []) if isinstance(s, str)],
+                           # 下面这批是"能用来筛"的元数据。挑的都是在你库里覆盖率
+                           # 够高的：分辨率/时长/入库时间接近全量，年份 84%，厂牌/
+                           # 分级/评分 33~38%。封面覆盖 0%、ProviderIds 13%，不采。
+                           'year': self._number(item.get('ProductionYear')),
+                           'height': self._number(item.get('Height')),
+                           'runtime_seconds': round(self._number(item.get('RunTimeTicks')) / 10_000_000),
+                           'container': str(item.get('Container') or '').split(',')[0].strip(),
+                           'rating': str(item.get('OfficialRating') or ''),
+                           'community_rating': float(self._number(item.get('CommunityRating'))),
+                           'has_subtitles': bool(item.get('HasSubtitles')),
+                           'date_created': str(item.get('DateCreated') or ''),
+                           'studios': [str(studio['Name']) for studio in (item.get('Studios') or [])
+                                       if isinstance(studio, dict) and studio.get('Name')],
+                           'directors': [person['Name'] for person in (item.get('People') or [])
+                                         if isinstance(person, dict) and person.get('Type') == 'Director'
+                                         and isinstance(person.get('Name'), str) and person['Name']]}
                     if key in collected:
                         collected[key].update(is_favorite=None, played=None, mapped=False, ambiguous=True,
                                               has_progress=None, playback_ticks=0, play_count=0)
@@ -346,8 +370,10 @@ class JellyfinReviewService:
             summary['cancelled'] = True
         except JellyfinReviewError as exc:
             summary['error'] = str(exc)
-        except Exception:
-            summary['error'] = '无法完成用户状态快照，已保留上次结果'
+        except Exception as exc:  # noqa: BLE001
+            # 别把异常吞成一句"失败"：用户看到那个提示根本无从下手。
+            summary['error'] = (f'无法完成用户状态快照，已保留上次结果：'
+                                f'{type(exc).__name__}: {str(exc)[:160]}')
         return summary
 
     def read_snapshot(self):

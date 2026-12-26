@@ -409,6 +409,16 @@ class SettingsPage(QWidget):
         r7.addWidget(self.input_marker)
         ff_lay.addLayout(r7)
 
+        self.chk_sync_tags = QCheckBox("替换成功后把「有码」等状态标签改成「无码破解」")
+        self.chk_sync_tags.setChecked(bool(self.cfg.sync_uncensored_tags))
+        self.chk_sync_tags.setToolTip(
+            "版本管理替换完成后，NFO 与 Jellyfin 两侧同步改标签：\n"
+            "只动状态类标签（有码 / 薄码 / 无码…），其它标签原样保留；\n"
+            "一个状态标签都没有时会补上「无码破解」。\n"
+            "关闭后只换文件，标签一概不动。"
+        )
+        ff_lay.addWidget(self.chk_sync_tags)
+
         self.btn_doctor = QPushButton("🩺 环境自检")
         self.btn_doctor.setToolTip("打印数据目录、工具路径、实测可用编码器/硬解方式")
         self.btn_doctor.clicked.connect(self._run_doctor)
@@ -1144,6 +1154,7 @@ class SettingsPage(QWidget):
         self.cfg.ffmpeg_hardware_accel = self._combo_value(self.input_hw)
         self.cfg.transcode_crf = self.spin_crf.value()
         self.cfg.restored_suffix_marker = self.input_marker.text()
+        self.cfg.sync_uncensored_tags = self.chk_sync_tags.isChecked()
         # 保存分集合并设置
         self.cfg.merge_output_container = self.combo_merge_container.currentData() or "mp4"
         # 留空表示"自动落到数据目录下的 backups/"，不能塞一个本机可能不存在的盘符
@@ -1229,6 +1240,7 @@ class SettingsPage(QWidget):
         self.input_ffmpeg_path.setText(DEFAULT_CONFIG["merge_ffmpeg_path"])
         self.spin_crf.setValue(DEFAULT_CONFIG["transcode_crf"])
         self.input_marker.setText(DEFAULT_CONFIG["restored_suffix_marker"])
+        self.chk_sync_tags.setChecked(DEFAULT_CONFIG["sync_uncensored_tags"])
         self.combo_merge_container.setCurrentIndex(
             self.combo_merge_container.findData(DEFAULT_CONFIG["merge_output_container"])
         )

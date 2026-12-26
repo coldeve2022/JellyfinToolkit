@@ -19,7 +19,13 @@ from dataclasses import dataclass
 from typing import Callable, Iterable, Optional
 from utils.media_review_query import aggregate_review
 
-__all__ = ["FilterRule", "FieldSpec", "FIELDS", "evaluate", "describe", "fields_for_ui"]
+__all__ = ["FilterRule", "FieldSpec", "FIELDS", "RELEASE_FIELDS", "evaluate", "describe", "fields_for_ui"]
+
+# The same field keys drive the page's filter editor and configurable columns.
+# Legacy getters remain readable by older callers, but retired fields must not
+# be restored as hidden conditions in the replacement workspace.
+RELEASE_FIELDS = ('number', 'files', 'state', 'candidates', 'favorite', 'played',
+                  'filename', 'lookup_status', 'magnets', 'tag_cnsub', 'tag_leak')
 
 #: 运算符 → 界面标签
 OPS = {
@@ -115,6 +121,80 @@ def _tagged(row, words: Iterable[str]) -> bool:
     return any(word.casefold() in text for word in words)
 
 
+def _meta_values(row, ctx, key):
+    """从当前后台快照里取这个作品所有副本的某个列表字段（标签 / 演员）。"""
+    lookup = ctx.get("review")
+    if not callable(lookup):
+        return []
+    out = []
+    for path in getattr(row, "paths", []) or []:
+        item = lookup(path) or {}
+        out.extend(item.get(key) or [])
+    return out
+
+
+def _tags(row, ctx) -> str:
+    return " ".join(sorted({str(v) for v in _meta_values(row, ctx, "tags") if str(v).strip()}))
+
+
+def _actors(row, ctx) -> str:
+    return " ".join(sorted({str(v) for v in _meta_values(row, ctx, "actors") if str(v).strip()}))
+
+
+def _join_meta(row, ctx, key) -> str:
+    return " ".join(sorted({str(v) for v in _meta_values(row, ctx, key) if str(v).strip()}))
+
+
+def _genres(row, ctx) -> str:
+    return _join_meta(row, ctx, "genres")
+
+
+def _studios(row, ctx) -> str:
+    return _join_meta(row, ctx, "studios")
+
+
+def _directors(row, ctx) -> str:
+    return _join_meta(row, ctx, "directors")
+
+
+def _rating(row, ctx) -> str:
+    return _join_meta(row, ctx, "rating")
+
+
+def _max_meta(row, ctx, key):
+    """作品级数值字段取各副本里的最大值（同一作品年份/评分通常相同，时长取最大）。"""
+    lookup = ctx.get("review")
+    if not callable(lookup):
+        return 0
+    values = []
+    for path in getattr(row, "paths", []) or []:
+        value = (lookup(path) or {}).get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            values.append(value)
+    return max(values, default=0)
+
+
+def _runtime_minutes(row, ctx) -> int:
+    seconds = _max_meta(row, ctx, "runtime_seconds")
+    return round(seconds / 60) if seconds else 0
+
+
+def _resolution(row, ctx) -> str:
+    """同一作品有多个副本时取最高那档，够 4K 就算 4K。"""
+    from utils.review_extra_filter import resolution_bucket
+
+    lookup = ctx.get("review")
+    if not callable(lookup):
+        return "unknown"
+    order = {"2160": 4, "1080": 3, "720": 2, "sd": 1, "unknown": 0}
+    best = "unknown"
+    for path in getattr(row, "paths", []) or []:
+        bucket = resolution_bucket(lookup(path) or {})
+        if order[bucket] > order[best]:
+            best = bucket
+    return best
+
+
 def _favorite(row, ctx) -> str:
     return _review_states(row, ctx)[0]
 
@@ -204,6 +284,25 @@ FIELDS: dict[str, FieldSpec] = {
                   lambda row, ctx: _tagged(row, ("-c.", "-ch.", "中字", "chs", "-cn."))),
         FieldSpec("tag_leak", "文件名含流出/破解", "bool", _BOOL_OPS,
                   lambda row, ctx: _tagged(row, ("流出", "破解", "leak", "uncensored"))),
+        # 标签 / 演员是"作品级"信息：同一作品任一副本带有，就算这个作品有。
+        # 用文本运算符，可以写"包含 三上"，也能写"等于"精确匹配。
+        FieldSpec("tags", "Jellyfin 标签", "text", _TEXT_OPS, _tags),
+        FieldSpec("actors", "演员", "text", _TEXT_OPS, _actors),
+        FieldSpec("genres", "类型（Genres）", "text", _TEXT_OPS, _genres),
+        FieldSpec("studios", "厂牌", "text", _TEXT_OPS, _studios),
+        FieldSpec("directors", "导演", "text", _TEXT_OPS, _directors),
+        FieldSpec("rating", "分级", "text", _TEXT_OPS, _rating),
+        FieldSpec("resolution", "分辨率", "enum", ("eq", "ne"), _resolution,
+                  choices=(("2160", "4K"), ("1080", "1080p"), ("720", "720p"),
+                           ("sd", "低于 720p"), ("unknown", "未知"))),
+        FieldSpec("runtime", "时长", "number", _NUM_OPS,
+                  lambda row, ctx: _runtime_minutes(row, ctx), unit="分钟"),
+        FieldSpec("year", "年份", "number", _NUM_OPS,
+                  lambda row, ctx: _max_meta(row, ctx, "year"), unit="年"),
+        FieldSpec("community_rating", "社区评分", "number", _NUM_OPS,
+                  lambda row, ctx: _max_meta(row, ctx, "community_rating"), unit="0–10"),
+        FieldSpec("subtitles", "有字幕", "bool", _BOOL_OPS,
+                  lambda row, ctx: bool(_max_meta(row, ctx, "has_subtitles"))),
         FieldSpec("favorite", "Jellyfin 喜欢", "enum", ("eq", "ne"),
                   _favorite,
                   choices=(("favorite", "已喜欢"), ("not_favorite", "未喜欢"),
@@ -323,6 +422,6 @@ def describe(rule: FilterRule) -> str:
 
 
 def fields_for_ui() -> list[tuple[str, str, tuple[str, ...], tuple[tuple[str, str], ...], str]]:
-    """给对话框用：[(key, label, ops, choices, unit)]，保持声明顺序。"""
+    """给页内筛选用：[(key, label, ops, choices, unit)]，与可配置列一致。"""
     return [(spec.key, spec.label, spec.ops, spec.choices, spec.unit)
-            for spec in FIELDS.values()]
+            for spec in (FIELDS[key] for key in RELEASE_FIELDS)]

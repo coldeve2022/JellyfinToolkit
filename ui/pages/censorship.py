@@ -35,6 +35,7 @@ from ui.censor_gallery import EvidenceGallery
 from config import ToolkitConfig
 from ui.services import busy, start_task, stop_page
 from ui.widgets import FileInputActions
+from utils.review_extra_filter import ExtraFilter
 from ui.censor_scan import CensorScanWorker
 from ui.censor_history import HistoryLoadWorker
 from ui.censor_release import ConnectionCheck
@@ -226,6 +227,7 @@ class CensorshipPage(QWidget):
         history.addAction('加载全部历史',self._load_history)
         history.addSeparator()
         history.addAction('忽略缓存，重新分析可见的未复核项',self._reanalyze_visible)
+        history.addAction('找出已替换的文件（旧标记不再适用）', self._find_replaced)
         menu.addSeparator()
         menu.addAction('检查设置…',self._show_settings)
         menu.addAction('使用说明',self._show_help)
@@ -309,6 +311,24 @@ class CensorshipPage(QWidget):
         for control in (self.combo_favorite, self.combo_playback):
             control.currentIndexChanged.connect(self._apply_filter)
             library_filters.addWidget(control)
+        # Jellyfin 的标签和演员：取值可能上百个，用带搜索的多选对话框，
+        # 多选之间是「或」，与其它筛选条件取交集。
+        self._selected_tags: set[str] = set()
+        self._selected_actors: set[str] = set()
+        self.btn_tags = QPushButton('标签')
+        self.btn_actors = QPushButton('演员')
+        for button, kind in ((self.btn_tags, 'tags'), (self.btn_actors, 'actors')):
+            button.setProperty('taskInteractive', True)
+            button.clicked.connect(lambda _=False, k=kind, b=button: self._pick_meta(b, k))
+            library_filters.addWidget(button)
+        # 分辨率 / 时长 / 年份 / 评分 / 分级 / 厂牌 / 导演 / 字幕 / 入库时间
+        # 都收在一个对话框里，免得筛选行被按钮撑爆
+        self._extra = ExtraFilter()
+        self.btn_extra = QPushButton('更多筛选')
+        self.btn_extra.setProperty('taskInteractive', True)
+        self.btn_extra.clicked.connect(self._open_extra)
+        library_filters.addWidget(self.btn_extra)
+        self._sync_meta_buttons()
         self.combo_library_sort.currentIndexChanged.connect(self._apply_library_sort)
         library_filters.addWidget(self.combo_library_sort)
         left_lay.addLayout(library_filters)
@@ -573,6 +593,52 @@ class CensorshipPage(QWidget):
             self._start_scan(paths,force=True)
         else:
             self._stats_label.setText('当前没有可重新分析的未复核项；延后视频请从选择菜单手动勾选')
+
+    # ── 找出"磁盘上的文件已换、记录还是旧版本"的那些 ──
+    def _find_replaced(self):
+        """Lada 破解或下载无码版覆盖原文件之后，检测页往往还挂着当时手动打的「有码」。
+
+        人工标记按文件版本（大小 + 纳秒 mtime + 采样哈希）绑定，所以只要把这批
+        文件重新检测一次，旧标记就会自然失效，不必逐个去改。
+        """
+        if busy(self):
+            return
+        from ui.services import CallWorker
+        service = self._service
+        worker = CallWorker(lambda stopped: service.store.stale_probes(should_stop=stopped))
+        self._stale_worker = worker
+        worker.result.connect(self._stale_found)
+        worker.error.connect(self._on_log)
+        self._stats_label.setText('正在比对磁盘文件与检测记录…')
+        start_task(self, worker, '查找已被替换的文件')
+
+    def _stale_found(self, data):
+        changed = data.get('changed') or []
+        missing = data.get('missing', 0)
+        scanned = data.get('scanned', 0)
+        if not changed:
+            self._stats_label.setText(
+                f"没有发现已替换的文件（比对 {scanned} 条记录"
+                + (f"；{missing} 个文件已不在原位置" if missing else '') + '）')
+            return
+        from ui.widgets import ScrollableListDialog
+
+        names = {CensorState.CENSORED.value: '有码', CensorState.UNCENSORED.value: '无码'}
+        lines = [f"{os.path.basename(item['path'])}   原标记：{names.get(item.get('state'), '未定')}"
+                 for item in changed]
+        notes = (f'只重新检测这 {len(changed)} 个文件，不是全库。检测按当前文件内容重新判定，'
+                 f'旧的人工标记对应的是旧版本，重检后自动失效。')
+        if missing:
+            notes += f'\n另有 {missing} 个文件已不在原位置，未列入。'
+        if ScrollableListDialog.ask(
+                self, title='发现已被替换的文件',
+                headline=f'{len(changed)} 个视频的内容和检测记录对不上了'
+                         f'（多半是换成了破解版）。',
+                lines=lines, notes=notes,
+                ok_text=f'重新检测这 {len(changed)} 个'):
+            self._start_scan([item['path'] for item in changed], force=True)
+        else:
+            self._stats_label.setText(f'已取消；{len(changed)} 个文件的旧记录保持不变')
 
     # ── 首次打开：异步读取完整持久历史，保留已保存的筛选 ──
     def showEvent(self, event):  # noqa: N802 - Qt 约定
@@ -1253,7 +1319,66 @@ class CensorshipPage(QWidget):
 
     def _scope_query(self):
         return ReviewQuery.from_values(self.search.text(), self.combo_conclusion.currentData(),
-                                       self.combo_favorite.currentData(), self.combo_playback.currentData())
+                                       self.combo_favorite.currentData(), self.combo_playback.currentData(),
+                                       tags=self._selected_tags, actors=self._selected_actors,
+                                       extra=self._extra)
+
+    def _meta_choices(self, kind) -> list[str]:
+        """当前列表里出现过的标签 / 演员取值，供多选对话框使用。"""
+        seen = set()
+        for path in self._results:
+            item = self.library_review.item(path) or {}
+            seen.update(str(v) for v in (item.get(kind) or []) if str(v).strip())
+        return sorted(seen, key=str.casefold)
+
+    def _sync_meta_buttons(self):
+        for button, chosen, label in ((self.btn_tags, self._selected_tags, '标签'),
+                                      (self.btn_actors, self._selected_actors, '演员')):
+            button.setText(f'{label} ({len(chosen)})' if chosen else label)
+        if hasattr(self, 'btn_extra'):
+            self.btn_extra.setText('更多筛选 ●' if self._extra.active else '更多筛选')
+            self.btn_extra.setToolTip(self._extra.describe() or '分辨率、时长、年份、厂牌、导演…')
+
+    def _extra_choices(self) -> dict:
+        """分级 / 厂牌 / 导演的候选取值，取自当前列表里出现过的值。"""
+        out = {'rating': set(), 'studios': set(), 'directors': set()}
+        for path in self._results:
+            item = self.library_review.item(path) or {}
+            rating = str(item.get('rating') or '').strip()
+            if rating:
+                out['rating'].add(rating)
+            for key in ('studios', 'directors'):
+                out[key].update(str(v) for v in (item.get(key) or []) if str(v).strip())
+        return {k: sorted(v, key=str.casefold) for k, v in out.items()}
+
+    def _open_extra(self):
+        from ui.extra_filter_dialog import ExtraFilterDialog
+        dialog = ExtraFilterDialog(self, current=self._extra, choices=self._extra_choices())
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        self._extra = dialog.value()
+        self._sync_meta_buttons()
+        self._apply_filter()
+
+    def _pick_meta(self, button, kind):
+        from ui.widgets import MultiPickDialog
+        values = self._meta_choices(kind)
+        if not values:
+            self._stats_label.setText(
+                f'当前列表还没有同步到{"标签" if kind == "tags" else "演员"}信息；'
+                '先「更多 → Jellyfin 喜欢与播放状态」同步一次')
+            return
+        chosen = self._selected_tags if kind == 'tags' else self._selected_actors
+        picked = MultiPickDialog.pick(
+            self, title=f'选择{"标签" if kind == "tags" else "演员"}',
+            values=values, selected=chosen,
+            hint='勾选任意一个即匹配；选多个时命中其中任意一个就算（或）。')
+        if picked is None:
+            return
+        chosen.clear()
+        chosen.update(picked)
+        self._sync_meta_buttons()
+        self._apply_filter()
 
     def _matches_scope(self, result, query=None) -> bool:
         """The shared favorite/playback/conclusion/search scope, without view."""
@@ -1269,6 +1394,10 @@ class CensorshipPage(QWidget):
             control.setCurrentIndex(0)
         for blocker in blockers:
             blocker.unblock()
+        self._selected_tags.clear()
+        self._selected_actors.clear()
+        self._extra = ExtraFilter()
+        self._sync_meta_buttons()
         self._apply_filter()
         self.workspace.schedule()
 

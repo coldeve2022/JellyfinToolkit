@@ -134,6 +134,9 @@ def test_visible_file_picker_to_queue(
     page.resize(900, 600)
     page.show()
     qapp.processEvents()
+    # 页面 busy 时会静默丢弃输入（这是产品行为）。全量跑时前面用例可能
+    # 还留着后台任务，直接点按钮就会没反应，队列一直是空的。
+    qtbot.waitUntil(lambda: not busy(page), timeout=15000)
     monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *a, **k: ([str(video)], ""))
     button = page.findChild(QPushButton, "input-files-" + role)
     assert button is not None, "File selection must be an explicit visible action"
@@ -162,6 +165,9 @@ def test_folder_picker_and_viewport_drop_share_queue(
     page.resize(900, 600)
     page.show()
     qapp.processEvents()
+    # 页面 busy 时会静默丢弃输入（这是产品行为）。全量跑时前面用例可能
+    # 还留着后台任务，直接点按钮就会没反应，队列一直是空的。
+    qtbot.waitUntil(lambda: not busy(page), timeout=15000)
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a, **k: str(first))
     button = page.findChild(QPushButton, "input-folders-" + role)
     assert button is not None, "Folder selection must not depend on dragging"

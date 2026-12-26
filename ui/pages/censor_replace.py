@@ -23,7 +23,7 @@ import csv
 import os
 from typing import Optional
 
-from PySide6.QtCore import Qt, Slot
+from PySide6.QtCore import Qt, Slot, QSignalBlocker
 from PySide6.QtCore import QMimeData, QUrl
 from PySide6.QtGui import QColor, QDrag, QGuiApplication
 from PySide6.QtWidgets import (
@@ -34,19 +34,19 @@ from PySide6.QtWidgets import (
 
 from censor import CensorService
 from censor.releases import ReleaseReport, ReleaseService
-from censor.release_filter import FIELDS, FilterRule
+from censor.release_filter import FIELDS, RELEASE_FIELDS, FilterRule
 from censor.release_query import NumberRow, ReleaseQuery
 from ui.release_filters import ReleaseFilterBar, ColumnFilterMenu, FilterHeader
 from censor.releases.models import normalize_number
 from ui.censor_release import ReleaseLookupWorker, ReleasePanel
 from ui.services import events, start_task
-from ui.widgets import make_number_item
+from ui.release_columns import COLUMN_FIELDS, COLUMN_WIDTHS, DEFAULT_HIDDEN, make_field_item
 from ui import theme
 
 __all__ = ["CensorReplacePage"]
 
-_COLUMNS = ["番号", "片数", "检索结果", "候选", "最大种子", "最近检索", "喜欢", "播放状态"]
-_COLUMN_FIELDS = ["number", "files", "state", "candidates", "magnet_size", "queried", "favorite", "played"]
+_COLUMN_FIELDS = list(COLUMN_FIELDS)
+_COLUMNS = [FIELDS[key].label for key in _COLUMN_FIELDS]
 
 _STATE_COLOR = {
     "confirmed": "#1e8449",   # 确有
@@ -110,10 +110,14 @@ class CensorReplacePage(QWidget):
         self._logic: str = 'and'
         self._column_values = {}
         self._snapshot_service = None
+        self._review_snapshot = None
         #: Jellyfin 快照（规范化路径 → 喜欢/播放状态）；空 = 未同步
         self._review_items: dict = {}
         self._refresh_owner = QWidget(self)
         self._refresh_owner.hide()
+        self._review_worker = None
+        self._review_owner = QWidget(self)
+        self._review_owner.hide()
         self._current_key: str = ""
         self._setup_ui()
         events.censor_changed.connect(self._on_censor_changed)
@@ -247,6 +251,12 @@ class CensorReplacePage(QWidget):
         self.btn_clear_filters = QPushButton('清除筛选')
         self.btn_clear_filters.clicked.connect(self._clear_filters)
         library_row.addWidget(self.btn_clear_filters)
+        self.btn_columns = QPushButton('显示列')
+        self.btn_columns.setProperty('taskInteractive', True)
+        library_row.addWidget(self.btn_columns)
+        self.btn_sync_review = QPushButton('同步喜欢/播放')
+        self.btn_sync_review.clicked.connect(self._sync_review)
+        library_row.addWidget(self.btn_sync_review)
         library_row.addStretch()
         self.lbl_filter_note = QLabel('')
         self.lbl_filter_note.setProperty('cssClass', 'muted-label')
@@ -279,11 +289,10 @@ class CensorReplacePage(QWidget):
         header.customContextMenuRequested.connect(self._header_menu)
         header.filter_requested.connect(self._header_menu)
         header.setToolTip("点击表头右侧 ▾ 筛选本列；点击标题排序；其他字段在上方添加条件")
-        self.table.setColumnWidth(0, 150)
-        self.table.setColumnWidth(1, 60)
-        self.table.setColumnWidth(2, 190)
-        self.table.setColumnWidth(3, 70)
-        self.table.setColumnWidth(4, 100)
+        for col, key in enumerate(_COLUMN_FIELDS):
+            self.table.setColumnWidth(col, COLUMN_WIDTHS[key])
+            self.table.setColumnHidden(col, key in DEFAULT_HIDDEN)
+            self.table.horizontalHeaderItem(col).setToolTip(FIELDS[key].label)
         self.table.itemSelectionChanged.connect(self._on_row_selected)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._table_menu)
@@ -313,21 +322,32 @@ class CensorReplacePage(QWidget):
         from ui.workspace_preferences import WorkspacePreferences
         self.workspace = WorkspacePreferences(self, 'release', self.table, splitter=body,
             filters={'search': self.search, 'state': self.state_filter,
-                     'favorite': self.combo_favorite, 'playback': self.combo_playback})
+                     'favorite': self.combo_favorite, 'playback': self.combo_playback},
+            column_keys=_COLUMN_FIELDS)
         state = self.workspace.state
         saved_rules = state.get('filter_rules') or []
         if isinstance(saved_rules, list):
-            self._rules = [FilterRule.from_dict(item) for item in saved_rules
-                           if isinstance(item, dict)]
+            self._rules = [FilterRule.from_dict(item) for item in saved_rules if isinstance(item, dict)]
+        retired = [rule.as_dict() for rule in self._rules if rule.field not in RELEASE_FIELDS]
+        if retired:
+            state['retired_filter_rules'] = retired
         self._logic = str(state.get('filter_logic') or 'and')
         self.filter_bar.set_rules(self._rules, self._logic)
         self._rules = self.filter_bar.rules()
         self._logic = self.filter_bar.logic_key()
-        saved_columns = state.get("column_filters", {})
+        saved_columns = state.get('column_filters', {})
         if isinstance(saved_columns, dict):
             self._column_values = {k: set(str(x) for x in v) for k, v in saved_columns.items()
-                                   if k in _COLUMN_FIELDS and isinstance(v, list)}
+                                   if k in RELEASE_FIELDS and isinstance(v, list)}
+            removed_columns = {k: v for k, v in saved_columns.items() if k not in RELEASE_FIELDS}
+            if removed_columns:
+                state['retired_column_filters'] = removed_columns
+                labels = '、'.join(FIELDS[k].label if k in FIELDS else k for k in removed_columns)
+                messages = [self.filter_bar.error.text(), '已停用移除的旧列筛选：' + labels]
+                self.filter_bar._set_error('；'.join(message for message in messages if message))
+        self._save_filters()
         self._filter()
+        self.btn_columns.setMenu(self.workspace.menu(self.btn_columns, columns_only=True))
         menu.addMenu(self.workspace.menu(more)).setText('工作区布局与偏好')
 
     # ── 数据 ──
@@ -491,27 +511,7 @@ class CensorReplacePage(QWidget):
         for row in sorted(self._rows.values(), key=lambda r: r.key):
             index = self.table.rowCount()
             self.table.insertRow(index)
-            values = [
-                row.number or "（无番号）",
-                str(len(row.paths)),
-                row.state_text,
-                str(len(row.report.candidates)) if row.report else "—",
-                row.best_magnet_text,
-                self._queried_at(row),
-                self._review_text(row, "favorite"),
-                self._review_text(row, "played"),
-            ]
-            for col, text in enumerate(values):
-                numeric = {1: len(row.paths), 3: len(row.report.candidates) if row.report else 0,
-                           4: FIELDS['magnet_size'].getter(row, {}),
-                           5: row.report.queried_at if row.report else 0}
-                item = make_number_item(text, numeric[col]) if col in numeric else QTableWidgetItem(text)
-                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
-                if col == 0:
-                    item.setData(Qt.UserRole, row.key)
-                if col == 2:
-                    item.setForeground(QColor(theme.color(_STATE_TOKEN.get(row.state_key, "text_primary"))))
-                self.table.setItem(index, col, item)
+            self._write_row_cells(index, row)
         self.table.setSortingEnabled(True)
         self._filter()
         if selected in self._rows and selected in {r.key for r in self._visible_rows()}:
@@ -634,17 +634,105 @@ class CensorReplacePage(QWidget):
         service = self._review_service()
         if context_key == service.context_key and data_dir == str(service._db_path.parent.resolve()):
             self._reload_review()
-            self._fill_table()
 
     def _reload_review(self):
         service = self._review_service()
-        snapshot = service.read_snapshot()
-        self._review_items = snapshot.items
-        ready = snapshot.status == 'ready'
+        self._review_snapshot = service.read_snapshot()
+        self._review_items = self._review_snapshot.items
+        ready = self._review_snapshot.status == 'ready'
         for combo in (self.combo_favorite, self.combo_playback):
             combo.setEnabled(ready)
-            combo.setToolTip('' if ready else snapshot.message)
-        self.lbl_filter_note.setText('' if ready else 'Jellyfin：' + snapshot.message)
+            combo.setToolTip('' if ready else self._review_snapshot.message)
+        self.lbl_filter_note.setText(
+            f'Jellyfin：快照 {len(self._review_items)} 项；缺少账号记录的状态显示未知'
+            if ready else 'Jellyfin：' + self._review_snapshot.message)
+        self._refresh_review_cells()
+
+    def _sync_review(self):
+        if self._review_worker is not None:
+            return
+        service = self._review_service()
+        if not service.user_id:
+            self.lbl_filter_note.setText('请先在「视频像素化检测」选择观看账号，再同步喜欢/播放')
+            return
+        from ui.services import CallWorker
+        worker = CallWorker(lambda stop: service.refresh(should_stop=stop))
+        self._review_worker = worker
+        worker.context_key = service.context_key
+        worker.data_dir = str(service._db_path.parent.resolve())
+        worker.result.connect(self._review_sync_result)
+        worker.error.connect(self._review_sync_error)
+        worker.finished.connect(self._review_sync_finished)
+        self.btn_sync_review.setEnabled(False)
+        self.lbl_filter_note.setText('正在只读同步当前账号的喜欢/播放状态…')
+        if not start_task(self._review_owner, worker, '同步替换清单喜欢与播放状态'):
+            self._review_worker = None
+            self.btn_sync_review.setEnabled(True)
+
+    @Slot(object)
+    def _review_sync_result(self, summary):
+        worker = self.sender()
+        service = self._review_service()
+        if (worker.context_key != service.context_key
+                or worker.data_dir != str(service._db_path.parent.resolve())):
+            return
+        if not summary.get('ok'):
+            self.lbl_filter_note.setText(summary.get('error') or '同步未完成，保留上次快照')
+            return
+        events.user_state_changed.emit(service.context_key, worker.data_dir)
+
+    @Slot(str)
+    def _review_sync_error(self, error):
+        self.lbl_filter_note.setText('用户状态同步失败，保留上次完整快照')
+
+    @Slot()
+    def _review_sync_finished(self):
+        self._review_worker = None
+        self.btn_sync_review.setEnabled(True)
+
+    def _refresh_review_cells(self):
+        sorting = self.table.isSortingEnabled()
+        self.table.setSortingEnabled(False)
+        with QSignalBlocker(self.table):
+            for index in range(self.table.rowCount()):
+                item = self.table.item(index, 0)
+                row = self._rows.get(item.data(Qt.UserRole)) if item else None
+                if row is not None:
+                    self._write_row_cells(index, row)
+        self.table.setSortingEnabled(sorting)
+        self._filter()
+
+    def _unknown_review_text(self, row):
+        snapshot = self._review_snapshot
+        status = getattr(snapshot, 'status', '')
+        if status == 'ready':
+            return '未知' if any(self._review_of(p) for p in row.paths) else '未匹配'
+        return {'no_user': '未选账号', 'missing': '未同步', 'unresolved': '来源未确定',
+                'invalid': '状态不可读', 'unavailable': '状态不可读',
+                'unsupported': '状态不可读'}.get(status, '未知')
+
+    def _review_tooltip(self, row):
+        snapshot = self._review_snapshot
+        if snapshot is not None and snapshot.status != 'ready':
+            return snapshot.message or '尚无可用用户状态；请同步当前观看账号'
+        matched = sum(bool(self._review_of(path)) for path in row.paths)
+        return (f'当前账号快照匹配 {matched}/{len(row.paths)} 个文件。'
+                '无匹配或缺少明确用户记录时显示未知，不按未喜欢或未播放处理。'
+                '喜欢按任一副本，已播放要求全部副本；可点击「同步喜欢/播放」更新。')
+
+    def _write_row_cells(self, index, row):
+        context = self._filter_context()
+        unknown = self._unknown_review_text(row)
+        tooltip = self._review_tooltip(row)
+        for col, field in enumerate(_COLUMN_FIELDS):
+            old = self.table.item(index, col)
+            selected = old.isSelected() if old else False
+            item = make_field_item(field, row, context,
+                unknown_text=unknown, review_tooltip=tooltip)
+            if field == 'state':
+                item.setForeground(QColor(theme.color(_STATE_TOKEN.get(row.state_key, 'text_primary'))))
+            self.table.setItem(index, col, item)
+            item.setSelected(selected)
 
     def _review_of(self, path: str) -> dict:
         if not self._review_items:
@@ -724,15 +812,8 @@ class CensorReplacePage(QWidget):
         menu.deleteLater()
 
     def _column_labels(self, field):
-        labels = dict(FIELDS[field].choices)
-        if field == 'queried':
-            from datetime import datetime
-            labels.update({key: datetime.fromtimestamp(float(key)).strftime('%Y-%m-%d %H:%M:%S')
-                           if float(key) > 0 else '从未检索' for key in self._column_counts(field)})
-        elif field == 'magnet_size':
-            labels.update({key: f'{float(key) / (1024 ** 3):.2f} GB' if float(key) > 0 else '无已知大小'
-                           for key in self._column_counts(field)})
-        return labels
+        spec = FIELDS[field]
+        return {'True': '是', 'False': '否'} if spec.kind == 'bool' else dict(spec.choices)
 
     def _sync_filter_summary(self):
         parts = []
@@ -1029,28 +1110,14 @@ class CensorReplacePage(QWidget):
                 f" · {len(row.paths) if row else 0} 个文件 · {report.as_text()}")
 
     def _update_row_cells(self, row: NumberRow) -> None:
-        """只刷这一行的 4 列，**不重建整表** —— 重建会丢掉当前选中。"""
+        """Every column uses the same field projection, including user-state cells."""
         for index in range(self.table.rowCount()):
             item = self.table.item(index, 0)
             if item and item.data(Qt.UserRole) == row.key:
                 sorting = self.table.isSortingEnabled()
                 self.table.setSortingEnabled(False)
-                cells = [row.state_text,
-                         str(len(row.report.candidates)) if row.report else "—",
-                         row.best_magnet_text,
-                         self._queried_at(row)]
-                for offset, text in enumerate(cells, start=2):
-                    cell = self.table.item(index, offset)
-                    if cell is not None:
-                        cell.setText(text)
-                        if offset == 3:
-                            cell.setData(Qt.UserRole, len(row.report.candidates) if row.report else 0)
-                        if offset == 4:
-                            cell.setData(Qt.UserRole, FIELDS['magnet_size'].getter(row, {}))
-                        if offset == 5:
-                            cell.setData(Qt.UserRole, row.report.queried_at if row.report else 0)
-                        if offset == 2:
-                            cell.setForeground(QColor(theme.color(_STATE_TOKEN.get(row.state_key, "text_primary"))))
+                with QSignalBlocker(self.table):
+                    self._write_row_cells(index, row)
                 self.table.setSortingEnabled(sorting)
                 self._filter()
                 return
@@ -1124,7 +1191,7 @@ class CensorReplacePage(QWidget):
         self.workspace.save()
         self._refresh_version += 1
         self._refresh_dirty = False
-        for pending in (self._refresh_worker, getattr(self, '_lookup_prepare', None)):
+        for pending in (self._refresh_worker, getattr(self, '_lookup_prepare', None), self._review_worker):
             if pending is not None and isValid(pending) and pending.isRunning():
                 pending.stop()
                 pending.wait(3000)

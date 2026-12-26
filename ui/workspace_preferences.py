@@ -11,12 +11,15 @@ from PySide6.QtWidgets import (QMenu, QDialog, QFormLayout, QSpinBox, QCheckBox,
 
 
 class WorkspacePreferences(QObject):
-    def __init__(self, owner, key, table, *, splitter=None, gallery=None, filters=None):
+    def __init__(self, owner, key, table, *, splitter=None, gallery=None, filters=None, column_keys=None):
         super().__init__(owner)
         import config
         self.path = config.DATA_DIR / "workspace_preferences.json"
         self.owner, self.key, self.table = owner, key, table
         self.splitter, self.gallery, self.filters = splitter, gallery, filters or {}
+        self.column_keys = tuple(column_keys or ())
+        if self.column_keys and len(self.column_keys) != table.columnCount():
+            raise ValueError('column_keys must match the table columns')
         self._applying = False
         self._menus = []
         self._default_header = bytes(table.horizontalHeader().saveState())
@@ -26,6 +29,8 @@ class WorkspacePreferences(QObject):
             filters={name: control.currentData() if hasattr(control, 'currentData') else control.text()
                      for name, control in self.filters.items()},
             shortcuts={"censored": "Alt+1", "uncensored": "Alt+2", "next": "Alt+3"})
+        if self.column_keys:
+            self._defaults['column_layout'] = self._capture_columns()
         if splitter:
             self._defaults['splitter'] = base64.b64encode(bytes(splitter.saveState())).decode()
         self.state = deepcopy(self._defaults)
@@ -71,6 +76,8 @@ class WorkspacePreferences(QObject):
             return
         try:
             self.state['header'] = base64.b64encode(bytes(self.table.horizontalHeader().saveState())).decode()
+            if self.column_keys:
+                self.state['column_layout'] = self._capture_columns()
             if self.splitter:
                 self.state['splitter'] = base64.b64encode(bytes(self.splitter.saveState())).decode()
                 self.state['vertical'] = self.splitter.orientation() == Qt.Vertical
@@ -92,7 +99,9 @@ class WorkspacePreferences(QObject):
                     self.state[key] = max(low, min(high, int(self.state[key])))
                 except (ValueError, TypeError):
                     self.state[key] = self._defaults[key]
-            if self.state.get('header'):
+            if self.column_keys:
+                self._restore_columns()
+            elif self.state.get('header'):
                 self._restore_layout('header', self.table.horizontalHeader().restoreState)
             # The identity column cannot be enabled through its disabled menu action.
             self.table.setColumnHidden(0, False)
@@ -139,6 +148,43 @@ class WorkspacePreferences(QObject):
             self._applying = False
         self._sync_menus()
 
+    def _capture_columns(self):
+        header = self.table.horizontalHeader()
+        return dict(order=[self.column_keys[header.logicalIndex(i)] for i in range(header.count())],
+            widths={key: self.table.columnWidth(i) for i, key in enumerate(self.column_keys)},
+            hidden=[key for i, key in enumerate(self.column_keys) if self.table.isColumnHidden(i)],
+            sort_key=(self.column_keys[header.sortIndicatorSection()]
+                      if 0 <= header.sortIndicatorSection() < len(self.column_keys) else None),
+            sort_desc=header.sortIndicatorOrder() == Qt.DescendingOrder)
+
+    def _restore_columns(self):
+        # Binary header layouts from older field lists are index-based and can
+        # assign saved hidden/width state to a completely different new field.
+        data = self.state.get('column_layout')
+        if not isinstance(data, dict):
+            return
+        header = self.table.horizontalHeader()
+        order = data.get('order', [])
+        order = list(dict.fromkeys(key for key in order if key in self.column_keys)) if isinstance(order, list) else []
+        order += [key for key in self.column_keys if key not in order]
+        for visual, key in enumerate(order):
+            header.moveSection(header.visualIndex(self.column_keys.index(key)), visual)
+        widths = data.get('widths', {})
+        widths = widths if isinstance(widths, dict) else {}
+        hidden = data.get('hidden', [])
+        hidden = hidden if isinstance(hidden, list) else []
+        for i, key in enumerate(self.column_keys):
+            try:
+                width = max(60, min(1600, int(widths.get(key, self.table.columnWidth(i)))))
+            except (TypeError, ValueError):
+                width = self.table.columnWidth(i)
+            self.table.setColumnWidth(i, width)
+            self.table.setColumnHidden(i, key in hidden and i != 0)
+        sort_key = data.get('sort_key')
+        if sort_key in self.column_keys:
+            header.setSortIndicator(self.column_keys.index(sort_key),
+                Qt.DescendingOrder if data.get('sort_desc') is True else Qt.AscendingOrder)
+
     def _restore_layout(self, key, restore):
         """A damaged layout must not prevent independent preferences restoring."""
         try:
@@ -157,9 +203,9 @@ class WorkspacePreferences(QObject):
         self.restore()
         self.save()
 
-    def menu(self, parent=None):
+    def menu(self, parent=None, *, columns_only=False):
         menu = QMenu(parent)
-        columns = menu.addMenu('显示列')
+        columns = menu if columns_only else menu.addMenu('显示列')
         column_actions = []
         for column in range(self.table.columnCount()):
             item = self.table.horizontalHeaderItem(column)
@@ -170,14 +216,15 @@ class WorkspacePreferences(QObject):
             action.toggled.connect(lambda checked, col=column: self._column(col, checked))
             column_actions.append(action)
         orientation = None
-        if self.splitter:
+        if self.splitter and not columns_only:
             action = menu.addAction('上下分栏')
             action.setCheckable(True)
             action.setChecked(self.splitter.orientation() == Qt.Vertical)
             action.toggled.connect(self._orientation)
             orientation = action
-        menu.addAction('字体、密度与复核偏好…', self.customize)
-        menu.addAction('恢复默认布局与偏好', self.reset)
+        if not columns_only:
+            menu.addAction('字体、密度与复核偏好…', self.customize)
+            menu.addAction('恢复默认布局与偏好', self.reset)
         self._menus.append((menu, columns, column_actions, orientation))
         return menu
 

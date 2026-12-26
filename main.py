@@ -169,6 +169,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument('--init-profile', action='store_true', help='明确初始化新资料库；已有身份文件的缺失库不会重建')
     parser.add_argument('--profile-info', action='store_true', help='只读显示实际资料库位置和状态后退出')
+    commands = parser.add_subparsers(dest='command')
+    upgrade = commands.add_parser('media-upgrade', help='无界面准备、执行和核对视频版本替换')
+    phases = upgrade.add_subparsers(dest='upgrade_phase', required=True)
+    prepare = phases.add_parser('prepare', help='生成审阅清单并保存快照')
+    prepare.add_argument('--candidate', action='append', required=True, help='本地新版本文件或目录，可重复')
+    prepare.add_argument('--original', action='append', required=True, help='原文件或目录，可重复')
+    for phase, help_text in (
+        ('execute', '执行已审阅的快照'),
+        ('verify', '核对已经替换的版本和继承状态'),
+    ):
+        action = phases.add_parser(phase, help=help_text)
+        action.add_argument('--snapshot', required=True, help='prepare 返回的 snapshot_id')
+        action.add_argument('--sha256', required=True, help='审阅通过的 snapshot_sha256')
     return parser
 
 
@@ -207,6 +220,12 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["JELLYFIN_TOOLKIT_PORTABLE"] = "1"
     if args.data_dir:
         os.environ["JELLYFIN_TOOLKIT_DATA_DIR"] = args.data_dir
+
+    if args.command == 'media-upgrade':
+        from utils.media_upgrade_cli import run
+
+        _force_utf8_when_piped()
+        return run(args)
 
     if args.profile_info:
         _force_utf8_when_piped()
