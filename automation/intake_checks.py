@@ -19,7 +19,7 @@ from utils import tools
 from utils.engine_output import probe_output
 from utils.file_scan import iter_media_files
 from utils.task_progress import BatchProgress
-from utils.video_preflight import local_input
+from utils.video_preflight import download_in_progress, local_input
 
 _TEMP = re.compile(r"\.(?:qkdownloading|downloading|partial|crdownload|download|original|backup|bak|!qb)(?:\.|$)", re.I)
 _SAMPLES = (.02, .18, .36, .55, .74, .93)
@@ -56,9 +56,7 @@ def _files(cfg, inputs, cancel, log):
                 info = path.lstat()
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     continue
-                if any(os.path.lexists(str(path) + ext)
-                       for ext in (".aria2", ".xltd", ".bt.xltd", ".part", ".crdownload", ".!qB",
-                                   ".partial", ".download", ".downloading", ".qkdownloading")):
+                if download_in_progress(path):
                     continue
                 yield path
             except OSError as exc:
@@ -198,7 +196,7 @@ def _inventory(index, path, facts, cancel):
     return intake_subtitles._state(state, reason, **fields)
 
 
-def scan(cfg, inputs, *, subtitles: bool, cancel, log, notify) -> list[dict]:
+def scan(cfg, inputs, *, subtitles: bool, cancel, log, notify, cached=None, on_item=None) -> list[dict]:
     """Check explicit local inputs without reading a server, catalogue or batch."""
     _check(cancel)
     paths = _files(cfg, inputs, cancel, log)
@@ -222,13 +220,21 @@ def scan(cfg, inputs, *, subtitles: bool, cancel, log, notify) -> list[dict]:
         key = hashlib.sha256(os.fsencode(os.path.normcase(str(path)))).hexdigest()[:24]
         row = dict(id=key, kind=kind, src=str(path), dst=str(path), src_size=0,
                    eligible=False, selected=False, stage="bad", reason="文件检查未通过")
+        reuse = False
         try:
             intake_library._regular(path)
             before = stamp(path.lstat())
             row.update(src_size=before[0], review_stamp=before)
-            row.update(_probe(tool, path, cancel))
-            progress.stage("六点非零字节检查")
-            row["nonzero_ratio"] = _sample(path, before, cancel)
+            prior = (cached or {}).get(str(path))
+            reuse = bool(prior and prior.get("stage") == "checked" and prior.get("review_stamp") == before)
+            if reuse:
+                # Reuse expensive stream facts, but always refresh sidecars.
+                row.update({k: prior[k] for k in ("duration", "width", "height", "codec", "audio",
+                                                 "audio_count", "embedded_tracks", "nonzero_ratio")})
+            else:
+                row.update(_probe(tool, path, cancel))
+                progress.stage("六点非零字节检查")
+                row["nonzero_ratio"] = _sample(path, before, cancel)
             reason = (f"{row['codec']} · {row['width']}×{row['height']} · {row['duration']:.1f} 秒"
                       f" · 六点抽样通过，最低非零比例 {row['nonzero_ratio']:.1%}")
             if subtitles:
@@ -237,7 +243,7 @@ def scan(cfg, inputs, *, subtitles: bool, cancel, log, notify) -> list[dict]:
                 reason = row["subtitle"]["reason"]
             _check(cancel)
             intake_library._regular(path)
-            if stamp(path.lstat()) != before:
+            if stamp(path.lstat()) != before or download_in_progress(path):
                 raise Stale("检查期间文件已变化，请重新检查")
             errors = [t["error"] for t in row.get("subtitle", {}).get("tracks", ()) if t.get("error")]
             if errors:
@@ -253,6 +259,8 @@ def scan(cfg, inputs, *, subtitles: bool, cancel, log, notify) -> list[dict]:
                     "review", "视频或字幕无法核对，未标为缺失", tracks=[], track_count=0, languages=[]
                 )
         results.append(row)
+        if on_item:
+            on_item(row, len(paths))
         log(f"{path.name} · {row.get('error') or row['reason']}")
-        progress.finish(row["stage"] == "checked")
+        progress.finish(row["stage"] == "checked", cached=reuse)
     return results

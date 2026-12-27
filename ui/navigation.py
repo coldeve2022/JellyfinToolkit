@@ -7,7 +7,7 @@ from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPen, QRadialGradie
 from PySide6.QtWidgets import QLineEdit, QPushButton, QSizePolicy, QStackedWidget, QWidget
 
 from ui import theme
-from ui.glass import _Spring, tint as _tint
+from ui.glass import _Spring, animate_value, tint as _tint
 
 
 # Simple 24-unit line icons, drawn at device resolution without SVG plugins/fonts.
@@ -82,7 +82,9 @@ class NavigationRail(QWidget):
         super().__init__()
         self.selected = None
         self.suggestion = None
-        self._spring = _Spring(self)
+        # 37 px rows, up to 11 px of stretch plus anti-aliasing. Restrict
+        # repaints to the swept band instead of waking every sidebar button.
+        self._spring = _Spring(self, vertical_margin=32)
 
     def suggest(self, button):
         if self.suggestion is not None:
@@ -118,8 +120,7 @@ class NavigationRail(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         rect = QRectF(button.geometry()).adjusted(2, 1, -2, -1)
-        speed = self._spring.velocity
-        stretch = min(11, abs(speed) * .003)
+        stretch = min(11., self._spring.stretch)
         if self._spring.state() == self._spring.State.Running:
             rect.moveCenter(QPointF(rect.center().x(), self._spring.x))
         rect.adjust(stretch * .35, -stretch, -stretch * .35, stretch)
@@ -193,6 +194,9 @@ class SidebarButton(QPushButton):
         self._animation.setEasingCurve(QEasingCurve.OutCubic)
         self._animation.valueChanged.connect(self._frame)
         self._spot = 34.0
+        self._activity = False
+        self._activity_level = 0.0
+        self._activity_animation = None
         self.setMouseTracking(True)
         self._drop_hover = False
 
@@ -239,14 +243,36 @@ class SidebarButton(QPushButton):
         if not self.isVisible() or self.window().property("reduceMotion") or self._mix == target:
             self._frame(target)
             return
-        self._animation.setDuration(290 if self.isChecked() else 155)
-        self._animation.setStartValue(self._mix)
-        self._animation.setEndValue(target)
-        self._animation.start()
+        animate_value(self._animation, self._mix, target, 195 if self.isChecked() else 140)
+
+    def _activity_frame(self, level):
+        self._activity_level = level
+        self.update(self.width() - 24, 0, 24, self.height())
+
+    def set_activity(self, active):
+        """Make running work visible on the compact rail, even without text."""
+        if self._activity == active:
+            return
+        self._activity = active
+        if self.window().property("reduceMotion") or not self.isVisible():
+            self.finish_activity()
+            return
+        if self._activity_animation is None:
+            self._activity_animation = QVariantAnimation(self)
+            self._activity_animation.setEasingCurve(QEasingCurve.OutCubic)
+            self._activity_animation.valueChanged.connect(self._activity_frame)
+        animate_value(self._activity_animation, self._activity_level, float(active), 190)
+
+    def finish_activity(self):
+        if self._activity_animation is not None:
+            self._activity_animation.stop()
+        self._activity_frame(float(self._activity))
 
     def hideEvent(self, event):
         self._animation.stop()
         self._mix = float(self.isChecked())
+        if self._activity_animation is not None:
+            self.finish_activity()
         super().hideEvent(event)
 
     def enterEvent(self, event):
@@ -292,8 +318,11 @@ class SidebarButton(QPushButton):
             p.setBrush(_tint("lens", .25) if self._drop_hover else Qt.NoBrush)
             p.drawRoundedRect(rect, radius, radius)
         p.save()
-        compact = self.width() < 80
-        p.translate((self.width() - 18) / 2 if compact else 12 + inset, (self.height() - 18) / 2)
+        # Follow the actual rail width through reversals. A binary switch at
+        # 80 px used to send the icon 18 px sideways in a single frame.
+        compact = min(1., max(0., (76 - self.width()) / 24)) ** 2
+        origin = 12 + ((self.width() - 18) / 2 - 12) * compact
+        p.translate(origin, (self.height() - 18) / 2)
         p.scale(.75, .75)
         pen = QPen(QColor(theme.color("accent" if self.isChecked() else "text_secondary")), 2)
         pen.setCapStyle(Qt.RoundCap)
@@ -302,14 +331,24 @@ class SidebarButton(QPushButton):
         p.setBrush(Qt.NoBrush)
         _draw_icon(p, self.icon_key)
         p.restore()
-        if compact:
+        if self._activity_level:
+            level = self._activity_level
+            point = QPointF(self.width() - 13 + 4 * compact, self.height() / 2 - 9 * compact)
+            p.setPen(Qt.NoPen)
+            p.setBrush(_tint("success", .18 * level))
+            radius = 5 + 2 * level
+            p.drawEllipse(point, radius, radius)
+            p.setBrush(_tint("success", level))
+            p.drawEllipse(point, 3.6 * level, 3.6 * level)
+        if self.width() < 68:
             p.end()
             return
+        p.setOpacity(min(1., (self.width() - 68) / 64))
         font = self.font()
         font.setBold(self.isChecked())
         p.setFont(font)
         p.setPen(QColor(theme.color("text_primary")))
-        bounds = self.rect().adjusted(41 + inset, 0, -6, 0)
+        bounds = self.rect().adjusted(41, 0, -24 if self._activity_level else -6, 0)
         p.drawText(bounds, Qt.AlignVCenter | Qt.AlignLeft,
                    p.fontMetrics().elidedText(self.text(), Qt.ElideRight, bounds.width()))
         p.end()

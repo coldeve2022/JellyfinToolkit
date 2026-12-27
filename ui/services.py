@@ -533,7 +533,7 @@ class TaskManager(QObject):
         if mutating:
             from automation.intake import monitor_owner
             active = monitor_owner()
-            if active and not (getattr(worker, "action", None) == "reconnect"
+            if active and not (getattr(worker, "action", None) in ("reconnect", "release_monitor")
                                and active == getattr(worker, "intake_id", None)):
                 self.start_error = "映简批次尚未确认结束。请在自动化工作台的新片入库中重连，避免同时写入。"
                 return False
@@ -1041,11 +1041,12 @@ def busy(owner, mutating=False):
     )
 
 
-def after_stopped(owner, callback):
+def after_stopped(owner, callback, *, finalize=False):
+    """Cancellation invalidates pending starts, but an explicit finalizer may still restore controls."""
     TaskManager.instance().track_pending_owner(owner)
     epoch = getattr(owner, '_task_epoch', 0)
     def advance():
-        if not isValid(owner) or epoch != getattr(owner, '_task_epoch', 0):
+        if not isValid(owner) or (not finalize and epoch != getattr(owner, '_task_epoch', 0)):
             return
         if getattr(owner.window(), '_closing', False):
             return

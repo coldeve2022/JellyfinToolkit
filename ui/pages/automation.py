@@ -65,6 +65,7 @@ class AutomationPage(QWidget):
 
     def _setup_ui(self) -> None:
         from ui.intake import IntakePage
+        from ui.workflow_editor import WorkflowEditor
 
         shell = QVBoxLayout(self)
         shell.setContentsMargins(14, 8, 14, 8)
@@ -79,8 +80,9 @@ class AutomationPage(QWidget):
         self.sections.setAccessibleName("工作方式")
         self.sections.addTab("全库审计")
         self.sections.addTab("新片入库")
-        self.sections.setFixedWidth(234)
-        shell.addWidget(PageHeader("自动化工作台", actions=(self.sections, self.templates)))
+        self.sections.addTab("我的流程")
+        self.sections.setFixedWidth(309)
+        shell.addWidget(PageHeader("自动化工作台", actions=(self.templates, self.sections)))
         self.modes = QStackedWidget()
         shell.addWidget(self.modes, 1)
         scroll = QScrollArea()
@@ -91,6 +93,9 @@ class AutomationPage(QWidget):
         self.modes.addWidget(scroll)
         self.intake = IntakePage(self.cfg, self)
         self.modes.addWidget(self.intake)
+        self.editor = WorkflowEditor(self.run_editor, self._pick_for_editor)
+        self.modes.addWidget(self.editor)
+        self.setAcceptDrops(True)
         root = QVBoxLayout(audit)
         root.setContentsMargins(0, 2, 4, 0)
         root.setSpacing(8)
@@ -177,6 +182,51 @@ class AutomationPage(QWidget):
         if not paths:
             return True
         return self.intake.receive(paths, from_library=True)
+
+    def _pick_for_editor(self, folder):
+        self.intake._pick(folder, receiver=lambda paths: self.run_editor(paths, dropped=False))
+
+    def run_editor(self, paths, *, dropped=True):
+        try:
+            recipe = self.editor.current()
+        except ValueError as exc:
+            self.editor.notice.setText(str(exc))
+            return False
+        return self._start_recipe(paths, recipe, dropped=dropped)
+
+    def receive_drop(self, paths):
+        """Sidebar drops use only an explicitly saved default, never an unsaved edit."""
+        import sqlite3
+        try:
+            recipe = self.editor.store.get()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.editor.notice.setText(f"读取默认流程失败 · {exc}")
+            self.sections.setCurrentIndex(2)
+            return False
+        return self._start_recipe(paths, recipe) if recipe else self.receive_intake(paths)
+
+    def _start_recipe(self, paths, recipe, *, dropped=True):
+        if not paths or busy(self) or busy(self.intake) or self.intake.running:
+            self.editor.notice.setText("工作台已有任务正在进行。请在任务中心查看进度。")
+            return False
+        started = self.intake.start_recipe(paths, recipe, dropped=dropped)
+        if started:
+            self.sections.setCurrentIndex(1)
+        else:
+            self.editor.notice.setText(self.intake.notice.text())
+        return started
+
+    def dragEnterEvent(self, event):
+        from ui.widgets import accept_url_drag
+        if busy(self) or self.intake.running:
+            event.ignore()
+            return
+        accept_url_drag(self, event)
+
+    def dropEvent(self, event):
+        from ui.widgets import receive_url_drop
+        receiver = self.run_editor if self.sections.currentIndex() == 2 else self.receive_drop
+        receive_url_drop(self, event, receiver)
 
     def _options(self, apply_all: bool) -> dict:
         return {

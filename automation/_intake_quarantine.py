@@ -11,7 +11,7 @@ from uuid import uuid4
 from automation._intake_yj import ordinary
 from automation.plans import file_identity
 from utils.file_ops import safe_replace
-from utils.video_preflight import local_input
+from utils.video_preflight import download_in_progress, local_input
 
 _CLEARANCE = {"skipped_existing", "skipped_template", "skipped_no_audio", "verified", "approved"}
 
@@ -99,6 +99,8 @@ def cleanup_plan(cfg, rows, batch_dir, *, cancel, log):
                 if kind == "source" and row.get("source_registered") is not False:
                     raise ValueError("新片源已登记或尚未核对其库内登记状态，请保留")
                 witness = _proof(row, batch, cancel)
+                if download_in_progress(ordinary(p)):
+                    raise ValueError("下载标记仍在，保留源文件")
                 identity = file_identity(ordinary(p), cancel)
                 if (
                     not identity
@@ -123,7 +125,7 @@ def cleanup_plan(cfg, rows, batch_dir, *, cancel, log):
     return entries
 
 
-def cleanup(cfg, rows, entries, batch_dir, *, cancel, log):
+def cleanup(cfg, rows, entries, batch_dir, *, cancel, log, before_move=None, after_move=None):
     from config import DATA_DIR
 
     stats = dict(
@@ -132,8 +134,22 @@ def cleanup(cfg, rows, entries, batch_dir, *, cancel, log):
     current = cleanup_plan(cfg, rows, batch_dir, cancel=cancel, log=log)
     approved = {e["path"]: e for e in current if e["safe"]}
     root = Path(DATA_DIR) / "quarantine"
+    stopping = False
+
+    def should_stop():
+        nonlocal stopping
+        stopping = stopping or cancel()
+        return stopping
+
+    def during_validation():
+        # safe_replace checks should_stop immediately after a successful
+        # validator. Latch Stop, but finish the two identity checks honestly:
+        # an exception here means failed publication, not a clean cancellation.
+        should_stop()
+        return False
+
     for entry in entries:
-        if cancel():
+        if should_stop():
             stats["skipped"].append("操作已停止，剩余原件保留")
             break
         if not isinstance(entry, dict) or approved.pop(entry.get("path", ""), None) != entry:
@@ -143,11 +159,14 @@ def cleanup(cfg, rows, entries, batch_dir, *, cancel, log):
 
         def verify(_stage):
             return (
-                file_identity(ordinary(entry["witness"]), cancel) == entry["output_identity"]
-                and file_identity(ordinary(source), cancel) == entry["identity"],
+                not download_in_progress(source)
+                and file_identity(ordinary(entry["witness"]), during_validation) == entry["output_identity"]
+                and file_identity(ordinary(source), during_validation) == entry["identity"],
                 "源文件或成片已改变",
             )
 
+        if before_move:
+            before_move()
         try:
             if not local_input(root.parent):
                 raise ValueError("隔离区父目录不安全")
@@ -162,14 +181,23 @@ def cleanup(cfg, rows, entries, batch_dir, *, cancel, log):
                 expected_source_hash=entry["identity"][-1],
                 allow_overwrite=False,
                 validator=verify,
-                should_stop=cancel,
+                should_stop=should_stop,
             )
-            if not result["ok"]:
-                raise ValueError(result["error"])
-            stats["deleted_files"] += 1
-            stats["quarantined_bytes"] += entry["size"]
-            stats["operation_ids"].append(result["operation_id"])
-            log(f"{source.name} 已移入隔离区，可在任务中心恢复")
         except (ValueError, OSError, sqlite3.Error) as exc:
+            if before_move:
+                raise
             stats["errors"].append(f"{source.name}：{exc}")
+            continue
+        if after_move:
+            after_move(entry, result)
+        if result["state"] == "cancelled":
+            stats["skipped"].append("操作已停止，剩余原件保留")
+            break
+        if not result["ok"]:
+            stats["errors"].append(f"{source.name}：{result['error']}")
+            continue
+        stats["deleted_files"] += 1
+        stats["quarantined_bytes"] += entry["size"]
+        stats["operation_ids"].append(result["operation_id"])
+        log(f"{source.name} 已移入隔离区，可在任务中心恢复")
     return stats

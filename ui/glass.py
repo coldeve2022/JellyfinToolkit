@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from PySide6.QtCore import (
-    QAbstractAnimation, QEvent, QObject, QPointF, QRectF, Qt, QVariantAnimation, QEasingCurve,
+    QAbstractAnimation, QEvent, QObject, QPointF, QRectF, QSignalBlocker, Qt, QVariantAnimation, QEasingCurve,
 )
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
 from PySide6.QtWidgets import QPushButton, QTabBar, QTabWidget, QWidget
@@ -15,6 +15,20 @@ def tint(token, opacity=1.0):
     color = QColor(theme.color(token))
     color.setAlphaF(opacity)
     return color
+
+
+def animate_value(channel, start, end, duration):
+    """Rebase from the displayed value, never emit the old timeline's samples."""
+    channel.stop()
+    # Changing the endpoints on a stopped QVariantAnimation still evaluates
+    # them at its previous time, synchronously resizing or flashing controls.
+    with QSignalBlocker(channel):
+        channel.setCurrentTime(0)
+        channel.setDuration(duration)
+        channel.setStartValue(start)
+        channel.setEndValue(end)
+    if start != end:
+        channel.start()
 
 
 class Workspace(QWidget):
@@ -35,43 +49,67 @@ class Workspace(QWidget):
 class _Spring(QAbstractAnimation):
     """A critically damped highlight. Reversing direction never overshoots."""
 
-    def __init__(self, owner):
+    def __init__(self, owner, *, vertical_margin=0):
         super().__init__(owner)
+        self._vertical_margin = vertical_margin
         self.x = self.velocity = self.target = 0.0
         self._start = self._speed = 0.0
+        self.span = self.target_span = self._start_span = 0.0
+        self.stretch = self._start_stretch = 0.0
 
     def duration(self):
         return 310
 
     def settle(self):
         self.stop()
+        old = self.x
         self.x, self.velocity = self.target, 0.0
-        self.parent().update()
+        self.span, self.stretch = self.target_span, 0.0
+        self._redraw(old)
 
-    def move_to(self, target, snap):
-        if not snap and target == self.target and self.state() == self.State.Running:
+    def _redraw(self, old):
+        if self._vertical_margin:
+            top = math.floor(min(old, self.x)) - self._vertical_margin
+            bottom = math.ceil(max(old, self.x)) + self._vertical_margin
+            self.parent().update(0, top, self.parent().width(), bottom - top)
+        else:
+            self.parent().update()
+
+    def move_to(self, target, snap, span=0.0):
+        if (not snap and target == self.target and span == self.target_span
+                and self.state() == self.State.Running):
             return
-        self.target = target
+        self.target, self.target_span = target, span
         distance = target - self.x
-        if snap or abs(distance) < .25:
+        if snap or (abs(distance) < .25 and abs(span - self.span) < .25):
             self.settle()
             return
         self.stop()
         self._start = self.x
-        # Retain velocity only while moving toward the new destination.
-        self._speed = distance * max(0.0, min(28.0, self.velocity / distance))
+        self._start_span, self._start_stretch = self.span, self.stretch
+        # A tab can change width without moving its centre. Keep only momentum
+        # toward a new centre and cap it without dividing by the distance.
+        self._speed = 0.0
+        if distance * self.velocity > 0:
+            self._speed = math.copysign(min(abs(self.velocity), 28.0 * abs(distance)), distance)
         self.start()
 
     def updateCurrentTime(self, ms):
+        old = self.x
         t = ms / 1000.0
         a = self._start - self.target
-        b = self._speed + 28 * a
-        decay = math.exp(-28 * t)
+        b = self._speed + 34 * a
+        decay = math.exp(-34 * t)
         self.x = self.target + (a + b * t) * decay
-        self.velocity = (self._speed - 28 * b * t) * decay
+        self.velocity = (self._speed - 34 * b * t) * decay
+        self.span = self.target_span + (self._start_span - self.target_span) * (1 + 34 * t) * decay
+        # One clock for centre, width and glass deformation. Preserve the
+        # current shape even if the user reverses at peak stretch.
+        self.stretch = (self._start_stretch + min(11., abs(a) * .045) * 34 * t * math.e) * decay
         if ms >= self.duration():
             self.x, self.velocity = self.target, 0.0
-        self.parent().update()
+            self.span, self.stretch = self.target_span, 0.0
+        self._redraw(old)
 
 
 class GlassTabs(QTabBar):
@@ -85,15 +123,26 @@ class GlassTabs(QTabBar):
         self.setExpanding(True)
         self.setFixedHeight(42)
         self._pointer = QPointF(-1, -1)
+        self._hover = QVariantAnimation(self)
+        self._hover.setEasingCurve(QEasingCurve.OutCubic)
+        self._hover.valueChanged.connect(self._hover_frame)
+        self._glow = 0.0
         self.currentChanged.connect(self._retarget)
 
     def _retarget(self, index, snap=False):
         if index >= 0:
-            center = QRectF(self.tabRect(index)).center().x()
-            self._spring.move_to(center, snap or not self.isVisible()
-                                 or self.window().property("reduceMotion"))
+            rect = QRectF(self.tabRect(index))
+            self._spring.move_to(rect.center().x(), snap or not self.isVisible()
+                                 or self.window().property("reduceMotion"), rect.width())
         else:
             self._spring.settle()
+
+    def tabLayoutChange(self):
+        super().tabLayoutChange()
+        # A neighbouring tab can disappear, or a count can change width,
+        # without currentChanged or a resize of this strip.
+        if hasattr(self, "_spring") and self.currentIndex() >= 0:
+            self._retarget(self.currentIndex())
 
     def tabSizeHint(self, index):
         size = super().tabSizeHint(index)
@@ -110,7 +159,22 @@ class GlassTabs(QTabBar):
 
     def hideEvent(self, event):
         self._spring.settle()
+        self.cancel_hover()
         super().hideEvent(event)
+
+    def _hover_frame(self, value):
+        self._glow = value
+        self.update()
+
+    def cancel_hover(self):
+        self._hover.stop()
+        self._hover_frame(0.0)
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        if not self.window().property("reduceMotion"):
+            self._pointer = event.position()
+            animate_value(self._hover, self._glow, 1.0, 115)
 
     def mouseMoveEvent(self, event):
         super().mouseMoveEvent(event)
@@ -121,8 +185,20 @@ class GlassTabs(QTabBar):
 
     def leaveEvent(self, event):
         super().leaveEvent(event)
-        self._pointer = QPointF(-1, -1)
-        self.update()
+        if self.window().property("reduceMotion"):
+            self.cancel_hover()
+        else:
+            animate_value(self._hover, self._glow, 0.0, 145)
+
+    def _lens_rect(self):
+        selected = QRectF(self.tabRect(self.currentIndex()))
+        spring = self._spring
+        moving = spring.state() == QAbstractAnimation.Running
+        stretch = min(14., spring.stretch) if moving else 0.
+        x = spring.x if moving else selected.center().x()
+        width = (spring.span if moving else selected.width()) - 6 + stretch
+        width = min(width, 2 * min(x, self.width() - x) - 4)
+        return QRectF(x - width / 2, 4 + stretch * .1, width, self.height() - 8 - stretch * .2)
 
     def paintEvent(self, event):
         # With scroll buttons let Qt handle partially visible tabs and offsets.
@@ -136,13 +212,7 @@ class GlassTabs(QTabBar):
         p.setBrush(tint("bg_card", .72))
         p.setPen(QPen(tint("border", .9), 1))
         p.drawRoundedRect(surface, 20, 20)
-        spring = self._spring
-        moving = spring.state() == QAbstractAnimation.Running
-        selected = QRectF(self.tabRect(self.currentIndex()))
-        stretch = min(14, abs(spring.velocity) * .0035) if moving else 0
-        width = selected.width() - 6 + stretch
-        x = spring.x if moving else selected.center().x()
-        lens = QRectF(x - width / 2, 4 + stretch * .1, width, self.height() - 8 - stretch * .2)
+        lens = self._lens_rect()
         p.setClipRect(surface)
         material = QLinearGradient(lens.topLeft(), lens.bottomRight())
         material.setColorAt(0, tint("lens", .30))
@@ -151,10 +221,9 @@ class GlassTabs(QTabBar):
         p.setBrush(material)
         p.setPen(QPen(tint("accent", .65 if self.hasFocus() else .33), 1.4))
         p.drawRoundedRect(lens, 16, 16)
-        if not self.window().property("reduceMotion"):
-            point = self._pointer if self.underMouse() else lens.topLeft()
-            light = QRadialGradient(point, 65)
-            light.setColorAt(0, tint("lens", .22))
+        if self._glow and not self.window().property("reduceMotion"):
+            light = QRadialGradient(self._pointer, 65)
+            light.setColorAt(0, tint("lens", .22 * self._glow))
             light.setColorAt(1, tint("lens", 0))
             p.setPen(Qt.NoPen)
             p.setBrush(light)
@@ -208,39 +277,38 @@ class _Highlight(QWidget):
         self._pressure = value
         self.update()
 
-    @staticmethod
-    def _run(animation, start, end, duration):
-        animation.stop()
-        animation.setStartValue(start)
-        animation.setEndValue(end)
-        animation.setDuration(duration)
-        animation.start()
-
     def react(self, event):
         kind = event.type()
         if kind == QEvent.Leave:
-            self._run(self._fade, self._level, 0.0, 185)
-            self._run(self._pulse, self._pressure, 0.0, 170)
+            animate_value(self._fade, self._level, 0.0, 185)
+            animate_value(self._pulse, self._pressure, 0.0, 170)
+            if not self._level:
+                self.cancel()
             return
-        if kind == QEvent.Enter or not self.isVisible():
+        if not self.isVisible():
             self.setGeometry(self.parentWidget().rect())
             self.show()
-            self._run(self._fade, self._level, 1.0, 145)
-        self._point = event.position()
-        if kind == QEvent.MouseButtonPress:
+            animate_value(self._fade, self._level, 1.0, 145)
+        elif kind == QEvent.Enter:
+            animate_value(self._fade, self._level, 1.0, 145)
+        keyboard = kind in (QEvent.KeyPress, QEvent.KeyRelease)
+        self._point = QRectF(self.rect()).center() if keyboard else event.position()
+        if kind in (QEvent.MouseButtonPress, QEvent.KeyPress):
             # Give feedback on the press event itself, even before Qt's first
             # animation tick on a busy GUI thread.
             self._set_pressure(max(.28, self._pressure))
             self._set_level(max(.54, self._level))
-            self._run(self._fade, self._level, 1.0, 72)
-            self._run(self._pulse, self._pressure, 1.0, 72)
-        elif kind == QEvent.MouseButtonRelease:
-            self._run(self._pulse, max(self._pressure, .5), 0.0, 325)
+            animate_value(self._fade, self._level, 1.0, 72)
+            animate_value(self._pulse, self._pressure, 1.0, 72)
+        elif kind in (QEvent.MouseButtonRelease, QEvent.KeyRelease):
+            animate_value(self._pulse, self._pressure, 0.0, 245)
+            if keyboard or not self.rect().contains(self._point.toPoint()):
+                animate_value(self._fade, self._level, 0.0, 205)
         self.update()
 
     def _rest(self):
         if self._level == 0:
-            self.hide()
+            self.cancel()
 
     def cancel(self):
         self._fade.stop()
@@ -283,13 +351,21 @@ class ButtonFeedback(QObject):
 
     def eventFilter(self, button, event):
         kind = event.type()
-        if kind not in (QEvent.Enter, QEvent.MouseMove, QEvent.Leave,
+        if kind not in (QEvent.Enter, QEvent.MouseMove, QEvent.Leave, QEvent.Resize,
+                        QEvent.KeyPress, QEvent.KeyRelease, QEvent.EnabledChange,
                         QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.Hide):
             return False
         surface = getattr(button, "_glass_light", None)
-        if kind == QEvent.Hide or button.window().property("reduceMotion"):
+        if kind == QEvent.Resize:
+            if surface is not None and surface.isVisible():
+                surface.setGeometry(button.rect())
+            return False
+        if kind in (QEvent.Hide, QEvent.EnabledChange) or button.window().property("reduceMotion"):
             if surface is not None:
                 surface.cancel()
+            return False
+        if not button.isEnabled() or (kind in (QEvent.KeyPress, QEvent.KeyRelease)
+                                     and (event.key() != Qt.Key_Space or event.isAutoRepeat())):
             return False
         if surface is None and kind != QEvent.Leave:
             surface = button._glass_light = _Highlight(button)
@@ -302,5 +378,7 @@ def settle_feedback(container):
     """Finish live control feedback immediately when Reduce Motion is enabled."""
     for spring in container.findChildren(_Spring):
         spring.settle()
+    for bar in container.findChildren(GlassTabs):
+        bar.cancel_hover()
     for light in container.findChildren(_Highlight):
         light.cancel()

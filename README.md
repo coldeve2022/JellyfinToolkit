@@ -3,7 +3,7 @@
 </p>
 
 <p align="center"><strong>查重、补字幕、压缩视频、原位换片</strong><br>
-在 Windows 上整理本地视频和服务器片库。</p>
+把常用步骤存成模板，下次拖入视频就能用。</p>
 
 <p align="center">
   <a href="https://github.com/coldeve2022/JellyfinToolkit/releases/latest"><img src="docs/showcase/download.svg" alt="下载 Windows 版" width="148" align="middle"></a>
@@ -15,7 +15,9 @@
   <img src="docs/showcase/insight-light.png" width="100%" alt="库概览，展示 1386 条视频、216 项收藏、56 组重复版本，以及分类占比和发行年份分布">
 </picture>
 
-<p align="center"><sub>v3.38.0 演示库实拍 · <a href="docs/showcase/insight-light.png">浅色</a> / <a href="docs/showcase/insight-dark.png">深色</a> · <a href="CHANGELOG.md">更新日志</a></sub></p>
+<p align="center"><sub>v3.39.0 演示库实拍 · <a href="docs/showcase/insight-light.png">浅色</a> / <a href="docs/showcase/insight-dark.png">深色</a> · <a href="CHANGELOG.md">更新日志</a></sub></p>
+
+<p align="center"><strong>本版亮点</strong>　<a href="#把常用步骤存成自己的流程">流程模板</a> · <a href="#从中断的文件继续">中断续办</a> · <a href="#切换与动效">动效优化</a></p>
 
 ## 快速开始
 
@@ -40,6 +42,39 @@
 | 看常看的演员、类型和年份，打开「未看推荐」挑片。[浅色原图](docs/showcase/profile-light.png) | 按标签筛选，逐部选择喜欢、保留或暂存。[深色原图](docs/showcase/review-dark.png) |
 
 ## 操作演示
+
+### 把常用步骤存成自己的流程
+
+按 <kbd>Ctrl</kbd> + <kbd>K</kbd> 搜 **我的流程**，或打开 **自动化工作台 → 我的流程**。从配对、入库打标、压缩、校验、字幕盘点、生成待审字幕和清理预览中勾选需要的步骤，页面下方会显示执行顺序。
+
+第一次可以试试 **压缩 + 字幕盘点**。工具会自动勾选必需的校验。输入名称，勾选「用作侧栏拖入默认流程」，点「保存模板」。
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/showcase/workflow-light.png">
+  <img src="docs/showcase/workflow.gif" width="100%" alt="在我的流程勾选步骤、查看执行顺序并保存侧栏默认模板的实际操作">
+</picture>
+
+**拖到哪里，决定用哪套步骤。** 拖到侧栏「自动化工作台」使用已保存的默认模板。拖到「我的流程」页面使用当前勾选的步骤，适合临时调整一次。先看计划，涉及换片、压缩、安装字幕或移入隔离区时，再确认具体文件。
+
+[浅色界面](docs/showcase/workflow-light.png) · [深色界面](docs/showcase/workflow-dark.png) · [步骤组合与中断恢复](docs/新片入库.md#保存流程和续办)
+
+### 从中断的文件继续
+
+按 <kbd>Ctrl</kbd> + <kbd>K</kbd> 搜 **续办**，或进入 **新片入库 → 继续批次 → 中断待续办**。也可以把相同文件按原模板再次拖入，打开已保存的批次。每个批次保留创建时的步骤，之后修改模板只影响新批次。
+
+本地压缩按文件记录进度。续办时会核对成片、原件和备份，跳过已完成项。中断时正在编码的那一个视频从头编码。
+
+<details>
+<summary><strong>看一次实际续办</strong>　8 集视频查到第 3 集时停止，重新打开后找出 4 集缺字幕的影片</summary>
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/showcase/resume.png">
+  <img src="docs/showcase/resume.gif" width="100%" alt="搜索续办，打开已处理 3 项的字幕检查批次，继续盘点共 8 集，其中 4 集缺字幕">
+</picture>
+
+[查看中断时的清单](docs/showcase/resume.png) · [查看续办演示](docs/showcase/resume.gif)
+
+</details>
 
 ### 按这次的任务选择步骤
 
@@ -105,6 +140,12 @@
 | 校对元数据和播放历史 | **NFO 关联修复**处理改名或转码后的关联文件，**数据库工具**检查表结构和迁移播放记录 |
 | 定期检查整个库 | **自动化工作台 → 全库审计**选择检查项目，保存模板，按报告把待处理文件送到对应工具 |
 
+## 切换与动效
+
+页面内容保持原位，选中高亮跟随标签的宽度和位置。连续点击展开与收起时，动画从当前位置接着走。按 <kbd>Ctrl</kbd> + <kbd>B</kbd> 收起侧栏，任务中心图标上的状态点会提示你还有任务在运行。
+
+在 **设置 → 外观** 切换深浅色，或开启「减少动态效果」让正在播放的反馈立即停止。点保存后，下次启动沿用你的选择。
+
 ## 环境自检
 
 打开 **设置 → 媒体工具 → 工具位置**，按需配置并点击「环境自检」。Windows 包自带应用运行环境，以下媒体工具和模型由使用者另配。
@@ -121,9 +162,9 @@
 ## 常见问题
 
 <details>
-<summary><strong>怎么切换深浅色，或减少动效？</strong></summary>
+<summary><strong>怎样切换模板，或恢复原来的侧栏拖入方式？</strong></summary>
 
-在「设置 → 外观」预览并保存。新资料库默认浅色。按 <kbd>Ctrl</kbd> + <kbd>B</kbd> 收展侧栏，按 <kbd>Alt</kbd> + <kbd>←</kbd> 返回上一页。
+在「我的流程」的名称下拉框选择模板。取消「用作侧栏拖入默认流程」后保存，侧栏就会恢复为新片配对。全库审计仍使用原有的 JSON 模板。按 <kbd>Alt</kbd> + <kbd>←</kbd> 可返回上一页。
 
 </details>
 

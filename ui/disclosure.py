@@ -1,6 +1,7 @@
 """Inline advanced controls. Keep the draft and tab order when folding a group."""
 from PySide6.QtCore import QEasingCurve, Qt, QVariantAnimation
 from PySide6.QtWidgets import QPushButton, QVBoxLayout, QWidget
+from ui.glass import animate_value
 
 
 class Disclosure(QWidget):
@@ -26,7 +27,7 @@ class Disclosure(QWidget):
         content.addWidget(body)
         panel.addWidget(self._clip)
         self._reveal = QVariantAnimation(self)
-        self._reveal.setEasingCurve(QEasingCurve.InOutCubic)
+        self._reveal.setEasingCurve(QEasingCurve.OutCubic)
         self._reveal.valueChanged.connect(self._clip.setMaximumHeight)
         self._reveal.finished.connect(self._settle)
         self.toggle.toggled.connect(self._change)
@@ -61,14 +62,15 @@ class Disclosure(QWidget):
         if start == target:
             self._settle()
             return
-        self._reveal.setDuration(max(90, min(220, 220 * abs(target - start) // (height + 4))))
-        self._reveal.setStartValue(start)
-        self._reveal.setEndValue(target)
-        self._reveal.start()
+        duration = max(85, min(235, 235 * abs(target - start) // (height + 4)))
+        animate_value(self._reveal, start, target, duration)
 
-    def hideEvent(self, event):
+    def finish_motion(self):
         if self._reveal.state() == QVariantAnimation.Running:
             self._settle()
+
+    def hideEvent(self, event):
+        self.finish_motion()
         super().hideEvent(event)
 
     def _settle(self):

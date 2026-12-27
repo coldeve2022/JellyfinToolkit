@@ -8,6 +8,13 @@ class ManualPreview(ValueError):
     """The automatic check would exceed its scope. Offer the manual command."""
 
 
+def download_in_progress(path):
+    """Call only after the parent and the file have passed local-path checks."""
+    return any(os.path.lexists(str(path) + ext)
+               for ext in (".aria2", ".xltd", ".bt.xltd", ".part", ".crdownload", ".!qB",
+                           ".partial", ".download", ".downloading", ".qkdownloading"))
+
+
 def local_input(value):
     """Never probe a URL, UNC path, redirected drive or link automatically."""
     text = str(value)

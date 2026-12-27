@@ -16,7 +16,7 @@ from utils.library import detect_cd, is_junk_attachment_path
 from utils.media_types import normalize_exts
 from utils.merge import probe_part
 from utils.tools import resolve_tool
-from utils.video_preflight import local_input
+from utils.video_preflight import download_in_progress, local_input
 
 _ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error)
 _TEMP = (
@@ -84,6 +84,8 @@ def _video(cfg, p):
     if detect_cd(p.stem)[1] or re.search(r"(?i)(^|[-_. ])(?:part|disc|disk)\s*\d+", p.stem):
         raise ValueError("分卷请使用合并或版本管理")
     _regular(p)
+    if download_in_progress(p):
+        raise ValueError("下载尚未完成，请在下载结束后重新配对")
 
 
 def _files(cfg, inputs, cancel, log):
@@ -301,7 +303,7 @@ def _assess(cfg, path, con, index, p, cancel, choice=None):
         return dict(row, reason=str(e))
 
 
-def scan(cfg, inputs, *, cancel, log, progress):
+def scan(cfg, inputs, *, cancel, log, progress, cached=None, on_item=None):
     paths = _files(cfg, [inputs] if isinstance(inputs, (str, Path)) else inputs, cancel, log)
     rows = []
     try:
@@ -309,11 +311,20 @@ def scan(cfg, inputs, *, cancel, log, progress):
         with db.connect(path) as con:
             index = _index(cfg, path, con, cancel)
             for i, p in enumerate(paths):
-                rows.append(_assess(cfg, path, con, index, p, cancel))
+                _check(cancel)
+                prior = (cached or {}).get(str(p))
+                # Reuse only if both the watched paths and the library are unchanged.
+                # apply_item always re-reads the complete evidence before any write.
+                item = prior if prior and _unchanged(prior, path) else _assess(cfg, path, con, index, p, cancel)
+                rows.append(item)
+                if on_item:
+                    on_item(item, len(paths))
                 progress(int((i + 1) * 100 / len(paths)))
     except InterruptedError:
         raise
     except _ERRORS as e:
+        if rows:
+            raise
         log(str(e))
         rows = [_assess(cfg, e, None, None, p, cancel) for p in paths]
     codes = Counter(r["code"] for r in rows)
@@ -331,6 +342,23 @@ def scan(cfg, inputs, *, cancel, log, progress):
             )
     progress(100)
     return rows
+
+
+def _unchanged(row, database):
+    if not row.get("eligible") or row.get("database") != str(database):
+        return False
+    try:
+        for name, field in (("src", "source_identity"), ("dst", "target_identity")):
+            if name == "dst" and row["src"] == row["dst"]:
+                continue
+            p = Path(row[name])
+            _regular(p)
+            s = p.stat()
+            if download_in_progress(p) or row[field][:4] != [s.st_size, s.st_mtime_ns, s.st_dev, s.st_ino]:
+                return False
+        return True
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
 
 
 def choose_candidate(cfg, row, index, *, cancel, log):

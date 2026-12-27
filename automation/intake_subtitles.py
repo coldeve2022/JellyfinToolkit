@@ -86,10 +86,11 @@ def _inspect_one(cfg, row, index, cancel):
                   can_review=selected["valid"], **fields)
 
 
-def inspect(cfg, rows, *, cancel, log, progress):
+def inspect(cfg, rows, *, cancel, log, progress, index=None):
     """Classify verified rows only, indexing each directory once per call."""
     rows = list(rows)
-    index = DirectoryIndex(cfg, cancel)
+    if index is None:
+        index = DirectoryIndex(cfg, cancel)
     results = {}
     for number, row in enumerate(rows, 1):
         checkpoint(cancel)

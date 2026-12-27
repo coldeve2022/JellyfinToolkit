@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QToolButton,
     QSizePolicy,
 )
-from PySide6.QtCore import Qt, QEvent, QFileInfo, QTimer, QEasingCurve, QVariantAnimation, QSignalBlocker
+from PySide6.QtCore import Qt, QEvent, QFileInfo, QTimer, QEasingCurve, QVariantAnimation
 from ui.services import (
     events,
     TaskManager,
@@ -35,7 +35,7 @@ from ui import theme
 from ui.styles import build_stylesheet, SIDEBAR_WIDTH
 from PySide6.QtGui import QColor, QKeySequence, QPalette, QShortcut
 from ui.navigation import NavigationRail, NavigationSearch, PageStack, RailToggle, SidebarButton
-from ui.glass import ButtonFeedback, Workspace, settle_feedback
+from ui.glass import ButtonFeedback, Workspace, animate_value, settle_feedback
 from ui.routes import GROUPS, LOCAL_QUEUES, NAV_ITEMS, NAV_LABELS, PINNED, matches
 from ui.routes import SCOPE_BOUND_PAGES as _SCOPE_BOUND_PAGES
 from utils.task_progress import preferred_active, task_summary
@@ -164,7 +164,6 @@ class MainWindow(QMainWindow):
         self.rail_toggle.toggled.connect(self._toggle_rail)
         self._rail_width = QVariantAnimation(self)
         self._rail_width.setEasingCurve(QEasingCurve.OutCubic)
-        self._rail_width.setDuration(220)
         self._rail_width.valueChanged.connect(sidebar.setFixedWidth)
         self._rail_width.finished.connect(self._settle_rail)
         QShortcut(QKeySequence("Ctrl+B"), self, self.rail_toggle.click)
@@ -288,6 +287,10 @@ class MainWindow(QMainWindow):
             settle_feedback(self)
             for button in self._nav_buttons:
                 button.set_active(button.isChecked())
+            self._task_button.finish_activity()
+            from ui.disclosure import Disclosure
+            for group in self.findChildren(Disclosure):
+                group.finish_motion()
         return super().event(event)
 
     def _toggle_rail(self, compact):
@@ -299,17 +302,14 @@ class MainWindow(QMainWindow):
         self._brand.setVisible(not compact)
         self._filter_navigation(self.nav_search.text())
         target = 68 if compact else SIDEBAR_WIDTH
-        if self.property("reduceMotion") or not self.isVisible():
+        start = self.sidebar.width()
+        if self.property("reduceMotion") or not self.isVisible() or start == target:
             self.sidebar.setFixedWidth(target)
             self._settle_rail()
             return
-        # Retarget from the live width. Updating a stopped animation's endpoints
-        # otherwise emits intermediate widths at its previous playback time.
-        with QSignalBlocker(self._rail_width):
-            self._rail_width.setCurrentTime(0)
-            self._rail_width.setStartValue(self.sidebar.width())
-            self._rail_width.setEndValue(target)
-        self._rail_width.start()
+        # A short reversal should not take a second full-width transition.
+        duration = min(220, 95 + 125 * abs(target - start) // (SIDEBAR_WIDTH - 68))
+        animate_value(self._rail_width, start, target, duration)
 
     def _settle_rail(self):
         idx = self.stack.currentIndex()
@@ -453,9 +453,12 @@ class MainWindow(QMainWindow):
         if self.nav_search.text().strip() and self._search_hits:
             idx = self._search_hits[self._match_cursor]
             query = self.nav_search.text().strip().casefold()
-            if (NAV_LABELS[idx] == "自动化工作台" and any(
+            if NAV_LABELS[idx] == "自动化工作台" and any(k in query for k in ("模板", "流程", "工作流")):
+                self.ensure_page(idx).sections.setCurrentIndex(2)
+                self._navigate(idx)
+            elif (NAV_LABELS[idx] == "自动化工作台" and any(
                     word in query for word in ("入库", "新片", "ltx", "压缩", "映简", "校验", "盘点", "批次",
-                                              "收尾", "清理", "配对"))):
+                                              "收尾", "清理", "配对", "续办"))):
                 if self.open_intake():
                     self._pages[idx].intake.focus_mode(query)
             else:
@@ -486,7 +489,7 @@ class MainWindow(QMainWindow):
         # A later scope-bar show/hide otherwise resizes a live, scrolling page.
         page = self._pages[idx]
         module = type(page).__module__.rsplit(".", 1)[-1]
-        in_intake = module == "automation" and page.sections.currentIndex() == 1
+        in_intake = module == "automation" and page.sections.currentIndex() != 0
         self.scope_bar.set_context(module in _SCOPE_BOUND_PAGES and not in_intake)
         self.scope_bar.setVisible(module in _SCOPE_BOUND_PAGES
                                   or module in {"subtitle_gen", "lada", "censorship"})
@@ -570,6 +573,7 @@ class MainWindow(QMainWindow):
             return
         manager = TaskManager.instance()
         active = [entry["record"] for entry in manager._active.values()]
+        self._task_button.set_activity(bool(active))
         text = "任务中心"
         if active:
             text += f"   ·   {len(active)}"

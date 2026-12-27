@@ -80,7 +80,8 @@ def _status(cli, db, plan):
     return _check_batch(result.get("batch"), plan)
 
 
-def prepare(cfg, rows, batch_dir, *, direct, cancel, log):
+def prepare(cfg, rows, batch_dir, *, direct, cancel, log, before_enqueue=None):
+    from utils.video_preflight import download_in_progress
     paths = _paths(rows, direct)
     if cancel():
         raise InterruptedError("已停止建队")
@@ -99,7 +100,7 @@ def prepare(cfg, rows, batch_dir, *, direct, cancel, log):
                 path.name,
                 re.I,
             )
-            or any(Path(name + s).exists() for s in (".aria2", ".xltd", ".part"))
+            or download_in_progress(path)
         ):
             raise ValueError(f"不能压缩临时、隔离或不支持的文件：{path.name}")
         stamp = file_identity(path, cancel)
@@ -120,6 +121,10 @@ def prepare(cfg, rows, batch_dir, *, direct, cancel, log):
             raise ValueError("压缩输入与库内同步内容不符，请先复核同步记录")
         videos[name] = yj.probe(cfg, name)
         identities[name] = stamp
+    if cancel():
+        raise InterruptedError("已停止建队")
+    if before_enqueue:
+        before_enqueue()
     reply, snapshot = yj.enqueue(cli, db, videos, batch_dir, cancel, log)
     skipped = reply.get("skipped_completed") or []
     if (
