@@ -138,18 +138,37 @@ def test_release_report_burst_preserves_sorted_identity_selection_and_filter(qtb
     original = page._filter
     calls = []
     monkeypatch.setattr(page, "_filter", lambda: calls.append(1) or original())
-    monkeypatch.setattr(page._release, "lookup", lambda number, **kw: ReleaseReport(
-        number=number, availability=Availability.CONFIRMED, cache_hit=True))
+    requested = []
+
+    def cached_report(number, **kwargs):
+        requested.append(number)
+        return ReleaseReport(number=number, availability=Availability.CONFIRMED, cache_hit=True)
+
+    monkeypatch.setattr(page._release, "lookup", cached_report)
+    expected = set(page._rows)
     try:
-        # Use the real menu and worker, backed solely by synthetic reports.
+        # Offscreen menus have no guaranteed screen position or mouse grab.
+        # Start through the real menu and prove the command reached the worker
+        # before checking for idle (also true before any work has started).
         QTest.mouseClick(page.more, Qt.LeftButton)
         popup = page.more.menu()
         action = page.more.action_for(page.btn_lookup_all)
-        QTest.mouseClick(popup, Qt.LeftButton, Qt.NoModifier, popup.actionGeometry(action).center())
+        qtbot.waitUntil(popup.isVisible)
+        assert action.isEnabled()
+        popup.setActiveAction(action)
+        with qtbot.waitSignal(page.btn_lookup_all.clicked, timeout=2500):
+            QTest.keyClick(popup, Qt.Key_Return)
+        qtbot.waitUntil(lambda: bool(requested))
         qtbot.waitUntil(lambda: not busy(page) and page._worker is None, timeout=10000)
+        assert len(requested) == len(expected) == 500 and set(requested) == expected, (
+            len(requested), sorted(expected - set(requested))[:5], page.lbl_summary.text()
+        )
         assert not page._pending_reports and len(calls) < 100
         assert page._current_key == selected
-        assert all(row.report and row.report.number == key for key, row in page._rows.items())
+        received = {key for key, row in page._rows.items() if row.report and row.report.number == key}
+        assert received == expected and page.table.rowCount() == 500, (
+            len(received), sorted(expected - received)[:5], page.lbl_summary.text()
+        )
         for i in range(page.table.rowCount()):
             item = page.table.item(i, 0)
             assert page._row_items[item.data(Qt.UserRole)] is item
